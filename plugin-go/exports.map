@@ -1,0 +1,12 @@
+{
+  global:
+    game_tick;
+    game_match;
+    game_settle;
+    game_plugin_version;
+    plugin_start;
+    plugin_accept;
+    plugin_status;
+  local:
+    *;
+};

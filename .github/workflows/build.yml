@@ -1,0 +1,51 @@
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: plugin-go/go.mod
+      - name: Tools (garble, zig)
+        run: |
+          set -euo pipefail
+          go install mvdan.cc/garble@v0.18.0
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.15.1/zig-x86_64-linux-0.15.1.tar.xz
+          echo "c61c5da6edeea14ca51ecd5e4520c6f4189ef5250383db33d01848293bfafe05  /tmp/zig.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-x86_64-linux-0.15.1" >> "$GITHUB_PATH"
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+      - name: Vet and gate
+        run: |
+          cd plugin-go && go vet ./... && cd ..
+          python3 tests/suite.py gate
+      - name: Build x86_64
+        run: python3 tools/build_dist.py
+      - name: Build arm64
+        run: |
+          DIST_DIR=dist-arm64 GOOS=linux GOARCH=arm64 \
+          CC="zig cc -target aarch64-linux-gnu.2.28" \
+          python3 tools/build_dist.py
+      - name: Smoke x86_64
+        run: |
+          cd dist && (PORT=18096 TUNNEL_ENABLE=0 timeout 20 python3 app.py > server.log 2>&1 &)
+          sleep 6
+          curl -sf http://127.0.0.1:18096/api/health
+          curl -sf -o /dev/null http://127.0.0.1:18096/
+          echo smoke-ok
+      - name: Package
+        run: |
+          tar -czf linying-x86_64.tar.gz -C dist app.py libgame.so
+          tar -czf linying-arm64.tar.gz -C dist-arm64 app.py libgame.so
+          sha256sum linying-*.tar.gz dist/libgame.so dist-arm64/libgame.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linying
+          path: linying-*.tar.gz
