@@ -664,6 +664,20 @@ def _route(conn, addr):
                          b"X-Content-Type-Options: nosniff\r\n\r\n" + body)
             conn.close()
             return
+        if (path == "/" or path.startswith("/api/")) and b"\r\n\r\n" in head:
+            for hl in head.split(b"\r\n\r\n", 1)[0].split(b"\r\n")[1:]:
+                if hl and b":" not in hl:
+                    body = b'{"error": "bad request"}'
+                    conn.sendall(b"HTTP/1.1 400 Bad Request\r\n"
+                                 b"Cache-Control: no-store\r\n"
+                                 b"Content-Length: " +
+                                 str(len(body)).encode() +
+                                 b"\r\nContent-Type: application/json; "
+                                 b"charset=utf-8\r\n"
+                                 b"X-Content-Type-Options: nosniff\r\n\r\n"
+                                 + body)
+                    conn.close()
+                    return
         if path == "/" or path.startswith("/api/"):
             conn.settimeout(30)
             Handler(_PrependSocket(conn, head), addr, _ServerInfo())
