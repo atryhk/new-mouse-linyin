@@ -264,6 +264,33 @@ func decodeSettings(path string, raw []byte) (settings, []byte, bool) {
 	return s, plain, true
 }
 
+// settingsDecodable is the pure (no preserve/log side
+// effects) form of decodeSettings' acceptance test, for
+// deciding whether the current file is worth rotating into
+// the .prev backup slot.
+func settingsDecodable(raw []byte) bool {
+	var s settings
+	plain, derr := decodeBlob(raw)
+	if derr != nil || json.Unmarshal(plain, &s) != nil {
+		return false
+	}
+	return s.MAC == "" || hmac.Equal([]byte(settingsMAC(s)), []byte(s.MAC))
+}
+
+// rotateSettingsBackup copies the current settings file to
+// <path>.prev before it is overwritten, but only when the
+// current file itself decodes: the backup slot must always
+// hold a restorable generation, never the damaged bytes
+// being replaced. Mirrors the state file's rotateKnownGood.
+// Best effort; never blocks the save that follows.
+func rotateSettingsBackup(path string) {
+	raw, err := readFileCapped(path, stateFileCap)
+	if err != nil || !settingsDecodable(raw) {
+		return
+	}
+	_ = writeFileAtomic(path+".prev", raw)
+}
+
 // loadSettingsFile reads one settings layer ("settings" or
 // "launcher"; the previous-generation names select the same
 // layers for existing callers). Every candidate is tried,
@@ -278,7 +305,7 @@ func loadSettingsFile(name string) settings {
 		// Unknown selector: treat it as a literal file name,
 		// the pre-variant behaviour.
 		path := filepath.Join(stateDir(), name)
-		raw, err := os.ReadFile(path)
+		raw, err := readFileCapped(path, stateFileCap)
 		if err != nil {
 			return settings{}
 		}
@@ -288,10 +315,39 @@ func loadSettingsFile(name string) settings {
 	type candidate struct {
 		path   string
 		legacy bool
+		backup bool // .prev generation of a variant file
 	}
 	var cands []candidate
 	for _, path := range listVariantFiles(base, "dat") {
 		cands = append(cands, candidate{path: path})
+	}
+	if base == settingsBase {
+		// Standing generation backup: a single damaged
+		// settings file must not silently reset the
+		// console password / TG / fixed-link credentials
+		// to defaults while the previous generation sits
+		// beside it.
+		seen := map[string]bool{}
+		for _, path := range listVariantFiles(base, "dat") {
+			seen[path+".prev"] = true
+			cands = append(cands, candidate{path: path + ".prev", backup: true})
+		}
+		// Main file deleted outright: its .prev must still
+		// be discoverable on its own.
+		if entries, err := os.ReadDir(stateDir()); err == nil {
+			for _, en := range entries {
+				name := strings.TrimSuffix(en.Name(), ".prev")
+				if name == en.Name() {
+					continue
+				}
+				if m := variantFileRe.FindStringSubmatch(name); m != nil &&
+					m[1] == base && m[3] == "dat" {
+					if path := filepath.Join(stateDir(), en.Name()); !seen[path] {
+						cands = append(cands, candidate{path: path, backup: true})
+					}
+				}
+			}
+		}
 	}
 	// Adopt previous narrative bases (settings/launcher) once:
 	// they are the newest legacy generation, before fixed names.
@@ -304,17 +360,31 @@ func loadSettingsFile(name string) settings {
 		cands = append(cands, candidate{
 			path: filepath.Join(stateDir(), legacy), legacy: true})
 	}
+	sawAny := false
 	for _, cand := range cands {
-		raw, err := os.ReadFile(cand.path)
+		raw, err := readFileCapped(cand.path, stateFileCap)
 		if err != nil {
 			if !os.IsNotExist(err) {
+				sawAny = true
 				logf("%s: saved settings could not be read, trying other copies", currentLogPrefix())
 			}
 			continue
 		}
+		sawAny = true
 		s, plain, ok := decodeSettings(cand.path, raw)
 		if !ok {
 			continue // preserved as .bad-*; try the next copy
+		}
+		if cand.backup {
+			mainPath := strings.TrimSuffix(cand.path, ".prev")
+			logf("%s: saved settings recovered from backup copy", currentLogPrefix())
+			if err := writeFileAtomic(mainPath, raw); err != nil {
+				logf("%s: saved settings backup restore could not be written", currentLogPrefix())
+			}
+			removeLegacySettings(base)
+			sweepOldVariantBase(base)
+			removeVariantDuplicates(base, mainPath)
+			return s
 		}
 		if !cand.legacy {
 			removeLegacySettings(base)
@@ -337,6 +407,12 @@ func loadSettingsFile(name string) settings {
 		}
 		return s
 	}
+	if sawAny {
+		// Files existed but none decoded: defaults are in
+		// use and that must never be silent (a reset
+		// password/TG looks exactly like this).
+		logf("%s: saved settings could not be recovered, defaults in use", currentLogPrefix())
+	}
 	return settings{}
 }
 
@@ -353,8 +429,15 @@ func savePrefs(s settings) error {
 		suffix = deploymentSuffix()
 	}
 	path := variantFilePath(settingsBase, "dat", suffix)
-	if err := writeFileAtomic(path, encodeForSuffix(suffix, settingsBase, raw)); err != nil {
+	rotateSettingsBackup(path)
+	enc := encodeForSuffix(suffix, settingsBase, raw)
+	if err := writeFileAtomic(path, enc); err != nil {
 		return err
+	}
+	// Seed the backup slot on the first save so recovery
+	// exists before the next overwrite, not after it.
+	if _, err := os.Stat(path + ".prev"); os.IsNotExist(err) {
+		_ = writeFileAtomic(path+".prev", enc)
 	}
 	removeLegacySettings(settingsBase)
 	sweepOldVariantBase(settingsBase)
@@ -502,24 +585,45 @@ func cfgDefault(key string) string {
 	return ""
 }
 
-// validArgoAuthValue: a bare token (no whitespace) or a JSON
-// credentials object, whose formatting spaces are legitimate
-// (pasted pretty-printed JSON must not be rejected).
-func validArgoAuthValue(v string) bool {
+// argoCred is the JSON credentials form of the fixed-tunnel
+// secret. parseArgoAuth is the ONE judgement of which form a
+// value is -- console validation, layer fallthrough and the
+// connector runner all go through it. (The runner used to
+// substring-match "TunnelSecret", so a bare token containing
+// that text was misrouted into the JSON form and the fixed
+// tunnel degraded; validation accepted compact JSON as a
+// "bare token" while the runner treated it as JSON.)
+type argoCred struct {
+	AccountTag   string `json:"AccountTag"`
+	TunnelSecret string `json:"TunnelSecret"`
+	TunnelID     string `json:"TunnelID"`
+}
+
+// parseArgoAuth returns (cred, isJSON, ok). A value starting
+// with "{" is JSON credentials or nothing; anything else is a
+// bare token (no whitespace). TunnelID must be UUID-shaped:
+// it is interpolated into tunnel.yml, so a crafted value with
+// newlines was a YAML injection into the connector config.
+func parseArgoAuth(v string) (argoCred, bool, bool) {
 	v = strings.TrimSpace(v)
 	if v == "" {
-		return false
+		return argoCred{}, false, false
 	}
-	if !strings.ContainsAny(v, " \t\r\n") {
-		return true
+	if !strings.HasPrefix(v, "{") {
+		return argoCred{}, false, !strings.ContainsAny(v, " \t\r\n")
 	}
-	var cred struct {
-		AccountTag   string `json:"AccountTag"`
-		TunnelSecret string `json:"TunnelSecret"`
-		TunnelID     string `json:"TunnelID"`
+	var cred argoCred
+	if json.Unmarshal([]byte(v), &cred) != nil ||
+		cred.AccountTag == "" || cred.TunnelSecret == "" ||
+		!validUUID(cred.TunnelID) {
+		return argoCred{}, true, false
 	}
-	return json.Unmarshal([]byte(v), &cred) == nil &&
-		cred.AccountTag != "" && cred.TunnelSecret != "" && cred.TunnelID != ""
+	return cred, true, true
+}
+
+func validArgoAuthValue(v string) bool {
+	_, _, ok := parseArgoAuth(v)
+	return ok
 }
 
 // cfgValidValue is the per-key validity rule for layer
@@ -557,7 +661,7 @@ func cfgValidValue(key, v string) bool {
 		if !strings.HasPrefix(s, "/") {
 			s = "/" + s
 		}
-		return validSubPath(strings.TrimSuffix(s, "/"))
+		return validSubPath(strings.TrimRight(s, "/"))
 	case "tunnel_protocol":
 		return strings.EqualFold(v, "http2") || strings.EqualFold(v, "quic")
 	case "chat_id":
@@ -747,14 +851,22 @@ func (e *engine) earlyDataOn() bool {
 // validSubPath is the one subscription-path rule for every layer
 // (console save, launcher file, environment): a reserved or
 // malformed value falls back to the built-in default instead of
-// shadowing the console, WS, health or preview routes.
-// (/leaderboard is an owner-choice collision: subscription
-// route priority wins by design.)
+// shadowing the console, WS, health, preview or any public
+// site route. The charset is URL-path-safe only: a path with
+// <, >, quotes, &, ;, @, controls or non-ASCII breaks client
+// subscription URLs (or forges markup where the URL is shown).
 func validSubPath(v string) bool {
-	if len(v) < 2 || !strings.HasPrefix(v, "/") ||
-		strings.ContainsAny(v, " \t\r\n?#%\\") || strings.Contains(v, "//") ||
-		strings.HasSuffix(v, "/login") {
+	if len(v) < 2 || len(v) > 128 || !strings.HasPrefix(v, "/") ||
+		strings.Contains(v, "//") || strings.HasSuffix(v, "/login") {
 		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' ||
+			c == '/' || c == '-' || c == '_' || c == '.' || c == '~') {
+			return false
+		}
 	}
 	// Dot segments would be cleaned by muxes/clients into a
 	// different path than the one configured (collision or
@@ -765,10 +877,15 @@ func validSubPath(v string) bool {
 		}
 	}
 	switch v {
-	case "/", "/ws", "/vless-ws", "/trojan-ws", "/healthz", "/preview", "/favicon.ico", "/robots.txt", consoleBase:
+	case "/", "/ws", "/vless-ws", "/trojan-ws", "/healthz", "/preview",
+		"/favicon.ico", "/robots.txt", "/leaderboard", "/spectate",
+		"/image-preview", "/about", "/api", "/assets",
+		"/assets/arena.css", "/assets/arena.js",
+		"/api/status", "/api/leaderboard", "/api/join", "/api/score",
+		consoleBase:
 		return false
 	}
-	for _, p := range []string{consoleBase + "/", "/api/", "/preview/"} {
+	for _, p := range []string{consoleBase + "/", "/api/", "/preview/", "/assets/"} {
 		if strings.HasPrefix(v, p) {
 			return false
 		}
@@ -785,7 +902,7 @@ func (e *engine) subPrefixCfg() string {
 		if !strings.HasPrefix(v, "/") {
 			v = "/" + v
 		}
-		v = strings.TrimSuffix(v, "/")
+		v = strings.TrimRight(v, "/")
 		if validSubPath(v) && !e.reservedSubPath(v) {
 			return v
 		}
@@ -1094,7 +1211,7 @@ func cgroupAncestors(root, dir string) []string {
 }
 
 func readCgroupInt(path string) (int64, bool) {
-	raw, err := os.ReadFile(path)
+	raw, err := readFileCapped(path, 4096)
 	if err != nil {
 		return 0, false
 	}
@@ -1383,7 +1500,7 @@ func loadCountryCache() (cc string, fresh bool) {
 	if !found {
 		return "", false
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readFileCapped(path, stateFileCap)
 	if err != nil {
 		return "", false
 	}
@@ -1474,11 +1591,28 @@ func (e *engine) waitCountryDelay(d time.Duration) bool {
 // republishes. Publishing happens outside the lock.
 func (e *engine) settleCountry(cc string) {
 	e.mu.Lock()
+	gen := e.countryGen
+	e.mu.Unlock()
+	e.settleCountryGen(cc, gen)
+}
+
+// settleCountryGen records a result for one re-arm
+// generation. A stale generation (a lookup that was in
+// flight when the owner cleared the prefix and re-armed the
+// gate) may still update the country value, but must not
+// close the fresh gate: that was the lost wakeup -- the
+// re-armed wait settled on the old lookup's outcome, or
+// never settled at all when the old loop exited early.
+func (e *engine) settleCountryGen(cc string, gen int64) {
+	if e == nil {
+		return // half-constructed engine: nothing to settle
+	}
+	e.mu.Lock()
 	changed := cc != "" && e.country != cc
 	if cc != "" {
 		e.country = cc
 	}
-	wasPending := !e.countrySettled
+	wasPending := !e.countrySettled && gen == e.countryGen
 	if wasPending {
 		e.countrySettled = true
 		if e.countryDone != nil {
@@ -1506,10 +1640,35 @@ func (e *engine) resolveCountry() {
 		e.countryRunning = false
 		e.mu.Unlock()
 	}()
-	e.resolveCountryOnce()
+	// If the gate was re-armed while a round was in flight,
+	// that round's settle no longer closes it and the spawn
+	// from restartCountryResolve was turned away by the
+	// single-flight guard: loop here until the current
+	// generation settles (or the engine stops), so the
+	// wakeup is never lost. Every once() exit path either
+	// settles its generation, observes quit, or returns on a
+	// filled prefix (the next round then settles from cache),
+	// so this cannot spin.
+	for {
+		e.mu.Lock()
+		gen := e.countryGen
+		e.mu.Unlock()
+		e.resolveCountryOnce(gen)
+		e.mu.Lock()
+		settled := e.countrySettled
+		e.mu.Unlock()
+		if settled {
+			return
+		}
+		select {
+		case <-e.quit:
+			return
+		default:
+		}
+	}
 }
 
-func (e *engine) resolveCountryOnce() {
+func (e *engine) resolveCountryOnce(gen int64) {
 	e.mu.Lock()
 	if e.countryDone == nil {
 		e.countryDone = make(chan struct{})
@@ -1526,7 +1685,7 @@ func (e *engine) resolveCountryOnce() {
 	// re-runs resolution (see applySettings).
 	if e.cfg("prefix") != "" {
 		cc, _ := loadCountryCache()
-		e.settleCountry(cc)
+		e.settleCountryGen(cc, gen)
 		return
 	}
 	endpoints := e.rotateEndpoints(countryEndpoints(envGet))
@@ -1535,7 +1694,7 @@ func (e *engine) resolveCountryOnce() {
 		// subscription nor TG waits on the network after a
 		// restart. Fresh: no lookup at all. Stale: refresh
 		// in the background below.
-		e.settleCountry(cc)
+		e.settleCountryGen(cc, gen)
 		if fresh || len(endpoints) == 0 {
 			return
 		}
@@ -1549,7 +1708,7 @@ func (e *engine) resolveCountryOnce() {
 			}
 			if got := e.fetchCountry(client, endpoints); got != "" {
 				saveCountryCache(got)
-				e.settleCountry(got)
+				e.settleCountryGen(got, gen)
 				return
 			}
 			select {
@@ -1560,7 +1719,7 @@ func (e *engine) resolveCountryOnce() {
 		}
 	}
 	if len(endpoints) == 0 {
-		e.settleCountry("")
+		e.settleCountryGen("", gen)
 		return
 	}
 	// Variant jitter before the first knock, quit-interruptible
@@ -1573,14 +1732,14 @@ func (e *engine) resolveCountryOnce() {
 	for {
 		if cc := e.fetchCountry(client, endpoints); cc != "" {
 			saveCountryCache(cc)
-			e.settleCountry(cc)
+			e.settleCountryGen(cc, gen)
 			return
 		}
 		now := time.Now()
 		if !now.Before(deadline) {
 			// Bounded wait over: publish without a prefix,
 			// keep retrying slowly in the background.
-			e.settleCountry("")
+			e.settleCountryGen("", gen)
 			for {
 				select {
 				case <-e.quit:
@@ -1592,7 +1751,7 @@ func (e *engine) resolveCountryOnce() {
 				}
 				if cc := e.fetchCountry(client, endpoints); cc != "" {
 					saveCountryCache(cc)
-					e.settleCountry(cc)
+					e.settleCountryGen(cc, gen)
 					return
 				}
 			}
@@ -1633,7 +1792,7 @@ func (e *engine) refreshCountryIfStale() {
 	if _, fresh := loadCountryCache(); fresh {
 		return
 	}
-	spawn("country", e.resolveCountry)
+	e.spawnRetry("country", e.resolveCountry)
 }
 
 // restartCountryResolve re-arms the bounded country wait after
@@ -1657,10 +1816,11 @@ func (e *engine) restartCountryResolve() {
 		return
 	}
 	e.countrySettled = false
+	e.countryGen++
 	e.countryDone = make(chan struct{})
 	e.countryDeadline = time.Now().Add(countryWaitBound)
 	e.mu.Unlock()
-	spawn("country", e.resolveCountry)
+	e.spawnRetry("country", e.resolveCountry)
 }
 
 // waitCountry holds a subscription fetch for the country result,
@@ -1801,8 +1961,10 @@ func tgChunks(text string) []string {
 			if j := strings.LastIndex(line, "</pre>"); j > i {
 				head, body, tail := line[:i], line[i+5:j], line[j+6:]
 				if head != "" {
-					add(head)
-					flush()
+					// Head/tail can themselves exceed the limit;
+					// chunk them instead of emitting an
+					// over-limit piece the API rejects.
+					chunks = append(chunks, tgChunks(head)...)
 				}
 				runes := []rune(body)
 				for len(runes) > 0 {
@@ -1814,7 +1976,7 @@ func tgChunks(text string) []string {
 					runes = runes[n:]
 				}
 				if tail != "" {
-					add(tail)
+					chunks = append(chunks, tgChunks(tail)...)
 				}
 				continue
 			}
@@ -1822,13 +1984,21 @@ func tgChunks(text string) []string {
 		runes := []rune(line)
 		for len(runes) > tgChunkLimit {
 			n := tgChunkLimit
-			// Do not cut inside a tag or entity.
-			if lt := strings.LastIndex(string(runes[:n]), "<"); lt > n-64 &&
-				!strings.Contains(string(runes[lt:n]), ">") {
-				n = lt
-			} else if amp := strings.LastIndex(string(runes[:n]), "&"); amp > n-16 &&
-				!strings.Contains(string(runes[amp:n]), ";") {
-				n = amp
+			// Do not cut inside a tag or entity. LastIndex
+			// returns a BYTE offset; using it as a rune index
+			// panicked (slice out of range) on multibyte text
+			// before the cut point, so convert explicitly.
+			window := string(runes[:n])
+			if lt := strings.LastIndex(window, "<"); lt >= 0 &&
+				!strings.Contains(window[lt:], ">") {
+				if ri := len([]rune(window[:lt])); ri > n-64 && ri > 0 {
+					n = ri
+				}
+			} else if amp := strings.LastIndex(window, "&"); amp >= 0 &&
+				!strings.Contains(window[amp:], ";") {
+				if ri := len([]rune(window[:amp])); ri > n-16 && ri > 0 {
+					n = ri
+				}
 			}
 			chunks = append(chunks, string(runes[:n]))
 			runes = runes[n:]
@@ -2005,9 +2175,21 @@ func (e *engine) tgNotifyBundle(force bool, bundle publishBundle) (bool, string)
 	e.tgSending = true
 	e.mu.Unlock()
 
-	text := tgReadyText(s, links)
 	spawn("notice-send", func() {
-		err := e.tgSend(text)
+		// A panic building or sending the notice must not
+		// wedge tgSending=true forever (the spawn guard
+		// recovers, but every later notice would queue as
+		// pending behind a sender that no longer exists).
+		// It is treated as a transient delivery failure.
+		err := func() (err error) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					recordDiagLine(fmt.Sprintf("recovered panic in notice send: %v", rec))
+					err = &tgError{msg: "send failed"}
+				}
+			}()
+			return e.tgSend(tgReadyText(s, links))
+		}()
 		var te *tgError
 		permanent := err != nil && errors.As(err, &te) && te.permanent
 		e.mu.Lock()
@@ -2048,12 +2230,18 @@ func (e *engine) tgNotifyBundle(force bool, bundle publishBundle) (bool, string)
 			logf("%s: notice delivery failed", currentLogPrefix())
 			recordConsoleDiag("notice delivery permanent failure: " + te.msg)
 		}
-		if pending && err == nil {
+		if pending && (err == nil || permanent) {
+			// Permanent failure used to swallow the pending
+			// request whole: it may carry newer content or a
+			// forced test send, neither of which the failed
+			// key suppresses. Re-evaluate it now; identical
+			// content still short-circuits on the key.
 			e.tgNotifyReady(pendingForce)
 		}
-		// On failure the retry timer above re-evaluates the
-		// latest snapshot; an immediate pending re-send would
-		// hammer the API at network RTT speed.
+		// On transient failure the retry timer above
+		// re-evaluates the latest snapshot; an immediate
+		// pending re-send would hammer the API at network
+		// RTT speed.
 	})
 	return true, ""
 }
@@ -2488,6 +2676,8 @@ func (e *engine) consolePage() string {
 <div class="hint">Argo 节点入口，可填域名、IP 或域名:端口；端口任意 1-65535，不填端口默认 443。多条入口用逗号分隔（最多 8 条），每条生成一组 Argo 节点。</div>
 <label>订阅路径</label><input id="sub_path" placeholder="没填用默认">
 <div class="row" style="margin-top:10px"><span>重启隧道</span><button style="padding:7px 14px" onclick="act('refresh')">重启</button></div>
+<div class="row"><span>强制重启服务器</span><button id="restartBtn" style="padding:7px 14px" onclick="forceRestart(this)">强制重启</button></div>
+<div class="hint">整个进程退出由面板重新拉起，会顺带拉最新版；点一次变确认、5 秒内再点一次才执行。</div>
 <div class="row"><span>TG 通知</span><select id="tg_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
 <label>TG 机器人 <code>BOT_TOKEN</code></label><input id="bot_token" type="password" placeholder="没填用默认机器人">
 <label>TG 接收 <code>CHAT_ID</code></label><input id="chat_id" placeholder="没填用默认">
@@ -2524,6 +2714,7 @@ let state={};
 const F=['argo_port','argo_domain','argo_auth','node_host','node_port','preferred','sub_path','bot_token','chat_id','prefix','console_pass','hy2_up','hy2_down','hy2_obfs','sni','fp','dns','max_conn'];
 const S=['tunnel_enable','tg_enable','early_data','tunnel_protocol','tunnel_probe'];
 function msg(t){const m=document.getElementById('msg');m.textContent=t||'';m.style.display=t?'block':'none'}
+function esc(t){const d=document.createElement('span');d.textContent=t==null?'':String(t);return d.innerHTML}
 function copyFallback(s){const ta=document.createElement('textarea');ta.value=s;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.left='0';ta.style.opacity='0';ta.style.fontSize='16px';document.body.appendChild(ta);try{ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);return document.execCommand('copy')}catch(e){return false}finally{ta.remove()}}
 async function copyText(t,name){const s=t||'';if(!s){msg(name+'暂不可用（等公网地址/隧道注册）');return}try{if(window.isSecureContext&&navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(s)}else if(!copyFallback(s)){throw 0}msg(name+'已复制')}catch(e){if(copyFallback(s))msg(name+'已复制');else msg('复制失败，请长按手动复制')}}
 async function load(n){n=n||0;let r;try{r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)})}catch(e){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
@@ -2531,7 +2722,7 @@ if(!r.ok){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败'
 state=await r.json();msg('');
 const tloc=(state.tunnel_locations&&state.tunnel_locations.length)?' · 节点 '+state.tunnel_locations.join('/'):'';
 document.getElementById('sub').textContent='运行 '+state.uptime+' · 内存 '+state.mem_mb+' MB · '+(state.tunnel_up?'隧道已注册'+tloc:(state.tunnel_registered?'隧道已注册，数据面确认中':'隧道未注册'));
-document.getElementById('nodes').innerHTML=state.node_names.length?state.node_names.map(n=>'<div class="row"><span>'+n+'</span><span class="badge on">已公布</span></div>').join(''):'<div class="row"><span>暂无可公布节点（等公网地址/隧道注册）</span></div>';
+document.getElementById('nodes').innerHTML=state.node_names.length?state.node_names.map(n=>'<div class="row"><span>'+esc(n)+'</span><span class="badge on">已公布</span></div>').join(''):'<div class="row"><span>暂无可公布节点（等公网地址/隧道注册）</span></div>';
 document.getElementById('thost').textContent=state.tunnel_host||'未注册';
 document.getElementById('detected').textContent=state.node_host_note||('当前公布地址：'+state.detected_host+'。不对就填手动的盖掉。');
 document.getElementById('prefixHint').textContent=state.prefix_note||'';
@@ -2547,6 +2738,7 @@ try{const r=await fetch(location.pathname+'/api/'+'sa'+'ve',{method:'POST',heade
 const j=await r.json();if(!r.ok||j.error){msg(j.error||'保存失败')}else{btn.textContent='已保存，生效中…';await pollApply(j.apply_seq);btn.textContent='保存并生效';load()}}
 catch(e){msg('保存请求失败，配置未改动')}btn.disabled=false;if(btn.textContent==='保存中…')btn.textContent='保存并生效';}
 async function pollApply(seq){for(let i=0;i<40;i++){await new Promise(r=>setTimeout(r,1500));try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)});if(!r.ok)continue;const s=await r.json();if(s.apply_seq!==seq)continue;if(s.apply_status==='ok'){msg('已保存并生效 ✓');return}if(s.apply_status==='failed'){msg(s.apply_msg||'生效失败，已回滚');return}}catch(e){}}msg('已保存，生效结果请刷新状态确认')}
+let restartArm=0;function forceRestart(b){const now=Date.now();if(now-restartArm>5000){restartArm=now;b.textContent='再点一次确认重启';setTimeout(()=>{if(Date.now()-restartArm>=5000)b.textContent='强制重启'},5100);return}restartArm=0;b.disabled=true;b.textContent='重启中…';act('restart')}
 async function act(a){msg('处理中…');try{const r=await fetch(location.pathname+'/api/'+a,{method:'POST',signal:AbortSignal.timeout(15000)});const j=await r.json();
 if(j.chat_id){document.getElementById('chat_id').value=j.chat_id;msg('Chat ID 已填入，记得保存')}else{msg(j.error||j.ok||'完成');if(a==='refresh')setTimeout(load,4000)}}
 catch(e){msg('请求失败')}}
@@ -2633,6 +2825,12 @@ func (e *engine) consoleState() map[string]any {
 	warnings := []string{}
 	if note := e.halfPairNote(); note != "" {
 		warnings = append(warnings, note)
+	}
+	e.mu.Lock()
+	fixedDegraded := e.fixedFailed
+	e.mu.Unlock()
+	if fixedDegraded {
+		warnings = append(warnings, "固定隧道上次未注册成功，已降级为临时隧道；改固定域名/密钥/协议后保存会自动重试固定。")
 	}
 	if e.memNote != "" {
 		warnings = append(warnings, e.memNote)
@@ -2771,7 +2969,7 @@ func validateSettings(s, old settings, e *engine) string {
 		if !strings.HasPrefix(v, "/") {
 			v = "/" + v
 		}
-		v = strings.TrimSuffix(v, "/")
+		v = strings.TrimRight(v, "/")
 		if !validSubPath(v) || e.reservedSubPath(v) {
 			return "订阅路径格式不对或与保留路径冲突"
 		}
@@ -2854,7 +3052,8 @@ func (e *engine) reservedSubPath(v string) bool {
 	if v == consoleBase || strings.HasPrefix(v, consoleBase+"/") {
 		return true
 	}
-	for _, p := range []string{"/api", "/preview", "/healthz"} {
+	for _, p := range []string{"/api", "/preview", "/healthz", "/assets",
+		"/leaderboard", "/spectate", "/image-preview", "/about"} {
 		if v == p || strings.HasPrefix(v, p+"/") {
 			return true
 		}
@@ -2874,14 +3073,54 @@ func (e *engine) reservedSubPath(v string) bool {
 // rollback on failure. The page never bounces, the session and
 // listeners survive every tier.
 func (e *engine) applySettings(old, next settings, seq int64) {
+	// Applies run strictly in save order. The save handler
+	// releases lifecycleMu before the spawned apply is
+	// scheduled, so a second save can persist and spawn its
+	// apply first; without this turnstile the two applies race
+	// for the lock and the stale one can land last, rolling
+	// back over the newer save. Waiting happens before taking
+	// lifecycleMu so the newer save handler is never blocked
+	// behind an apply that is only waiting its turn.
+	defer func() {
+		e.mu.Lock()
+		if seq > e.applyDoneSeq {
+			e.applyDoneSeq = seq
+		}
+		e.mu.Unlock()
+	}()
+	for {
+		e.mu.Lock()
+		turn := e.applyDoneSeq >= seq-1
+		e.mu.Unlock()
+		if turn {
+			break
+		}
+		select {
+		case <-e.quit:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()
 	defer func() {
+		// A panic mid-apply is a failed apply, never "ok":
+		// the console polls this status and a false ok sends
+		// the owner away believing the new settings live.
+		rec := recover()
 		e.mu.Lock()
 		if e.applySeq == seq && e.applyStatus == "applying" {
-			e.applyStatus, e.applyMsg = "ok", ""
+			if rec != nil {
+				e.applyStatus = "failed"
+				e.applyMsg = "保存已落盘但生效时出错，请重启后检查配置。"
+			} else {
+				e.applyStatus, e.applyMsg = "ok", ""
+			}
 		}
 		e.mu.Unlock()
+		if rec != nil {
+			panic(rec)
+		}
 	}()
 	// Snapshot the published direct endpoint so a failed core
 	// rebuild rolls it back too, not just the saved settings.
@@ -2930,7 +3169,7 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 			e.mu.Lock()
 			e.nodeHost, e.hostSource = "", ""
 			e.mu.Unlock()
-			spawn("egress", func() { e.resolveEgress(gen) })
+			e.spawnRetry("egress", func() { e.resolveEgress(gen) })
 		}
 	}
 	if n, err := strconv.Atoi(next.NodePort); err == nil && n > 0 {
@@ -2958,15 +3197,24 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 				e.applyMsg = "保存已落盘但生效失败，已回滚到上一份配置；检查刚改的值后重试。"
 			}
 			e.mu.Unlock()
+			// Roll back only while this save is still the
+			// newest: a later save already persisted its
+			// settings, and writing old over them (disk or
+			// memory) would silently lose it. The later
+			// apply runs after this one (seq order) and
+			// settles host/port from its own values.
 			e.mu.Lock()
-			if e.saved == next {
+			stillCurrent := e.applySeq == seq && e.saved == next
+			if stillCurrent {
 				e.saved = old
+				e.nodeHost, e.hostSource, e.publishPort = prevNodeHost, prevHostSource, prevPublishPort
+				e.hostGen++
 			}
-			e.nodeHost, e.hostSource, e.publishPort = prevNodeHost, prevHostSource, prevPublishPort
-			e.hostGen++
 			e.mu.Unlock()
-			if err := savePrefs(old); err != nil {
-				logf("%s: settings rollback could not be saved", currentLogPrefix())
+			if stillCurrent {
+				if err := savePrefs(old); err != nil {
+					logf("%s: settings rollback could not be saved", currentLogPrefix())
+				}
 			}
 			if err := e.rebuildCore(); err != nil {
 				logf("%s: settings rollback rebuild failed", currentLogPrefix())
@@ -2989,6 +3237,10 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 		e.restartTunnel()
 		return
 	}
+	// Probe just switched off (or was already off) with a
+	// registered-but-unverified tunnel: publish now instead
+	// of leaving nodes held until a reconnect.
+	e.verifyOnProbeOff()
 	e.publishNodes()
 }
 
@@ -3014,15 +3266,21 @@ func (e *engine) restartTunnel() {
 // repeated taps cannot churn the connector, while the queued
 // generation mechanism already coalesces restarts. Settings
 // changes call restartTunnel directly and are never throttled.
-func (e *engine) restartTunnelManual() {
+// Returns "" when a restart was queued, else the honest reason
+// it was not (the button used to report success either way).
+func (e *engine) restartTunnelManual() string {
+	if !e.tunnelEnabled() {
+		return "隧道开关是关的，先打开隧道再重启"
+	}
 	e.mu.Lock()
 	if time.Since(e.lastManualTunnelRestart) < 5*time.Second {
 		e.mu.Unlock()
-		return
+		return "刚重启过，等几秒再点"
 	}
 	e.lastManualTunnelRestart = time.Now()
 	e.mu.Unlock()
 	e.restartTunnel()
+	return ""
 }
 
 // targetArgoPort decides where the origin mux lives after a

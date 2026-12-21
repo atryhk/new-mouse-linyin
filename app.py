@@ -10,6 +10,7 @@ import ctypes
 import hashlib
 import io
 import json
+import lzma
 import os
 import socket
 import urllib.request
@@ -96,6 +97,8 @@ def manifest_bytes(m):
     keys = ["name", "file", "version", "abi", "sha256"]
     if m.get("url"):
         keys.append("url")  # download address is signed too
+    if m.get("encoding"):
+        keys.append("encoding")  # payload encoding is signed too
     core = {k: m[k] for k in keys}
     return json.dumps(core, sort_keys=True,
                       separators=(",", ":")).encode()
@@ -151,11 +154,24 @@ def check_update():
         staged = HERE / u.get("file", "libgame.so.new")
         tmp = HERE / (staged.name + ".tmp")
         digest = hashlib.sha256()
+        # Payload may be xz-compressed (signed "encoding":"xz");
+        # the manifest hash always covers the decompressed plugin,
+        # and what lands on disk is the plain plugin file.
+        decoder = (lzma.LZMADecompressor()
+                   if u.get("encoding") == "xz" else None)
+        total = 0
         with urllib.request.urlopen(u["url"], timeout=60) as r, \
                 open(tmp, "wb") as f:
             while chunk := r.read(65536):
+                if decoder is not None:
+                    chunk = decoder.decompress(chunk)
+                total += len(chunk)
+                if total > 512 * 1024 * 1024:
+                    raise ValueError("update payload too large")
                 digest.update(chunk)
                 f.write(chunk)
+            if decoder is not None and not decoder.eof:
+                raise ValueError("truncated update payload")
         if digest.hexdigest() != u["sha256"]:
             tmp.unlink(missing_ok=True)
             print("update rejected: hash mismatch", flush=True)
@@ -637,6 +653,17 @@ def _route(conn, addr):
         line = head.split(b"\r\n", 1)[0].decode("latin1", "replace")
         parts = line.split(" ")
         path = parts[1].split("?", 1)[0] if len(parts) >= 2 else ""
+        if "://" in path:
+            # absolute-URI form never reaches either stack
+            body = b'{"error": "bad request"}'
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\n"
+                         b"Cache-Control: no-store\r\n"
+                         b"Content-Length: " + str(len(body)).encode() +
+                         b"\r\nContent-Type: application/json; "
+                         b"charset=utf-8\r\n"
+                         b"X-Content-Type-Options: nosniff\r\n\r\n" + body)
+            conn.close()
+            return
         if path == "/" or path.startswith("/api/"):
             conn.settimeout(30)
             Handler(_PrependSocket(conn, head), addr, _ServerInfo())

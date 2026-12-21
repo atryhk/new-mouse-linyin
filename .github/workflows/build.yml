@@ -8,6 +8,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      LINYING_SIGN_SEED_HEX: ${{ secrets.LINYING_SIGN_SEED_HEX }}
+      PLUGIN_VERSION: "2"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -42,10 +45,10 @@ jobs:
           echo smoke-ok
       - name: Package
         run: |
-          tar -czf linying-x86_64.tar.gz -C dist app.py libgame.so
-          tar -czf linying-arm64.tar.gz -C dist-arm64 app.py libgame.so
-          sha256sum linying-*.tar.gz dist/libgame.so dist-arm64/libgame.so
+          tar -cJf linying-x86_64.tar.xz -C dist app.py libgame.so
+          tar -cJf linying-arm64.tar.xz -C dist-arm64 app.py libgame.so
+          sha256sum linying-*.tar.xz dist/libgame.so dist-arm64/libgame.so
       - uses: actions/upload-artifact@v4
         with:
           name: linying
-          path: linying-*.tar.gz
+          path: linying-*.tar.xz

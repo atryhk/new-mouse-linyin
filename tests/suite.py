@@ -286,13 +286,17 @@ def test_m2e():
         d = Path(td)
         shutil.copy(ROOT / "dist" / "app.py", d / "app.py")
         shutil.copy(ROOT / "dist" / "libgame.so", d / "libgame.so")
-        # update payload = same plugin bytes, version 2 manifest
-        payload = d / "payload.so"
-        shutil.copy(ROOT / "dist" / "libgame.so", payload)
+        # update payload = same plugin bytes, xz-compressed in
+        # transit, version 2 manifest (hash covers decompressed)
+        import lzma
+        raw = (ROOT / "dist" / "libgame.so").read_bytes()
+        payload = d / "payload.so.xz"
+        payload.write_bytes(lzma.compress(raw, preset=6))
+        assert payload.stat().st_size < len(raw) // 2
         manifest = {"name": "game", "file": "libgame.so.new", "version": 2,
                     "abi": 2,
-                    "sha256": hashlib.sha256(payload.read_bytes()).hexdigest(),
-                    "url": payload.as_uri()}
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "url": payload.as_uri(), "encoding": "xz"}
         core = json.dumps(manifest, sort_keys=True,
                           separators=(",", ":")).encode()
         manifest["pubkey"] = ed_publickey(SEED).hex()

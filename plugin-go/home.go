@@ -383,7 +383,7 @@ func (g *gameState) loadScoresLocked() {
 	)
 	readFailed := false
 	for _, cand := range cands {
-		raw, err := os.ReadFile(cand.path)
+		raw, err := readFileCapped(cand.path, 4<<20)
 		if os.IsNotExist(err) {
 			continue
 		}

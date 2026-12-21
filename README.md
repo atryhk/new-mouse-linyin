@@ -202,3 +202,34 @@ Ed25519 不在 Python 标准库，引依赖涨 RSS 且多一笔供应链账；
   剩余为特设结构账（同号 UDP、回环 8001、TLS 首字节分流）与 B+ 代价账
   （45MB 插件体积、strings 协议词成簇）。garble -literals 构建 >240s
   超时未采用。综合仍强 B+，本地在特设不变前提下到顶，待真机。
+
+## 脱敏/压缩实测（2026-12-21 han：使出全力）
+- 体积构成（本地变体构建实测，非推演）：现 dist .so 45,289,280B；
+  去掉 cloudflared 隧道层（桩替换）24,500,128B，即隧道层占
+  20.8MB（46%）；其余 sing-box 五节点+引擎+游戏 24.5MB。
+  plain stripped 47.5MB，garble -tiny 只省 2.3MB；
+  -gcflags=all=-l 构建失败（runtime nosplit 栈超限），此路不通。
+- 只保留 tunnel/run 两条命令（linkname 拿未导出 runCommand 的
+  原型）：44,963,200B，只省 0.33MB，但 strings 里 tunnel
+  676→444、cloudflare 288→160（死子命令帮助文本消失）。
+  代价是 linkname 脆弱+run 子命令 flag 需自维护，未真机/真隧道
+  验证前不合入，只记账为候选。
+- 去掉 DNS HTTPS/local transport 只省 0.26MB 且动解析行为，不做。
+- literals 全加密已实测否决（45MB→131MB，词未清零）。
+  剩余敏感词多为功能字符串（配置 type、订阅 scheme、WS 路径、
+  环境变量名、上游域名/请求头），scrub 它们会断功能，不动。
+- 压缩落地（不改落盘形态）：更新清单新增签名 encoding=xz，
+  更新下载流式解压、哈希仍验解压后插件、落盘仍是普通 .so；
+  45.3MB→11.35MB（preset6 实测）。CI 分发包 tar.gz→tar.xz
+  （15.9MB→约 11.3MB）。m2e 测试改 xz 载荷实测 staged→重启
+  floor=2 通过；gate 通过。未推送 GitHub，等 han 放行。
+- 真正的大头只有一条路：换掉/重写 cloudflared 核心（省 20.8MB
+  且 cloudflare/tunnel 词大减），但隧道协议（注册/QUIC/回退）
+  重写风险直接压在特设五节点上，未经 han 裁定不擅自动。
+
+## 全面加强轮（2026-12-22）
+- 引擎移植 simple 1932（1928 隧道 panic、探活/settings/MAC 修复全入），
+  启动器拥公网口适配重做，jpeg 导出删净。
+- 签名种子固定进仓 Actions secret，CI 注入，插件版本 2。
+- 十三席五层复检综合强 B+（文件 A-、运行时强 B、暴露 B、性质未知）；
+  盲区抓绝对 URI 换栈已修（统一 400），TRACE stock 页已修。
