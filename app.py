@@ -401,6 +401,7 @@ restart();loadLb();loadRooms();setInterval(loadRooms,3000);
 
 
 class Handler(BaseHTTPRequestHandler):
+    close_connection = True
     protocol_version = "HTTP/1.1"
     server_version = ""
     sys_version = ""
@@ -471,7 +472,7 @@ class Handler(BaseHTTPRequestHandler):
                 out = [{"id": rid, "players": len(r["players"]),
                         "tick": r["tick"], "checksum": r.get("checksum")}
                        for rid, r in rooms.items()]
-            self.send_json(200, {"rooms": out})
+            self.send_json(200, {"rooms": out, "server": server_tag()})
         else:
             self.send_json(404, {"error": "not found"})
 

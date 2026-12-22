@@ -233,3 +233,9 @@ Ed25519 不在 Python 标准库，引依赖涨 RSS 且多一笔供应链账；
 - 签名种子固定进仓 Actions secret，CI 注入，插件版本 2。
 - 十三席五层复检综合强 B+（文件 A-、运行时强 B、暴露 B、性质未知）；
   盲区抓绝对 URI 换栈已修（统一 400），TRACE stock 页已修。
+
+## 吸收 simple 1969（2026-12-23）
+引擎全量移植 simple 2026121969（隧道守护默认 eooce 撒手模式、
+probation/HY2/build 单调门等修复全入）；修 50 轮猫鼠三条：
+/api/rooms 补 server 字段、游戏栈单连接不复用防双站穿帮。
+404 长度归一化为 simple 特设保留。

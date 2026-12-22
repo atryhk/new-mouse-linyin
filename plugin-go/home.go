@@ -49,6 +49,7 @@ const (
 	gameScoresKeep   = 100
 	gameDistinctMax  = 8 // new sessions per client address per minute
 	gameScoreMax     = 6 // score submissions per client address per minute
+	gameIssueMax     = 30 // minted lobby ids per client address per minute
 )
 
 // Previous-generation branded names, assembled at runtime so
@@ -87,6 +88,7 @@ type gameState struct {
 	loadErr      bool // a candidate existed but could not be read; retry, never persist over it
 	distinctHits map[string][]time.Time
 	scoreHits    map[string][]time.Time
+	issueHits    map[string][]time.Time
 	// suffix is this deployment's scores-file suffix, injected
 	// by engine.gameState from the variant salt; scoresSuffix
 	// is the suffix of the scores file actually discovered or
@@ -106,6 +108,7 @@ func (e *engine) gameState() *gameState {
 			issued:       map[string]time.Time{},
 			distinctHits: map[string][]time.Time{},
 			scoreHits:    map[string][]time.Time{},
+			issueHits:    map[string][]time.Time{},
 			suffix:       e.fileSuffixFor("scores"),
 		}
 	})
@@ -133,10 +136,14 @@ func clientAddrKey(r *http.Request) string {
 		host = r.RemoteAddr
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() {
-			if cf := net.ParseIP(strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip"))); cf != nil {
-				return cf.String()
-			}
+		if cf := trustedClientIP(r); cf != nil {
+			ip = cf
+		}
+		// IPv6 /64 prefix key: rotating addresses inside one
+		// allocation must not mint fresh rate-limit identities.
+		if ip4 := ip.To4(); ip4 == nil {
+			masked := ip.Mask(net.CIDRMask(64, 128))
+			return masked.String() + "/64"
 		}
 		return ip.String()
 	}
@@ -382,6 +389,7 @@ func (g *gameState) loadScoresLocked() {
 		candidate{path: filepath.Join(stateDir(), legacyScoresFile), encoded: true, migrate: true},
 	)
 	readFailed := false
+	var unreadable []string
 	for _, cand := range cands {
 		raw, err := readFileCapped(cand.path, 4<<20)
 		if os.IsNotExist(err) {
@@ -389,6 +397,7 @@ func (g *gameState) loadScoresLocked() {
 		}
 		if err != nil {
 			readFailed = true
+			unreadable = append(unreadable, cand.path)
 			continue
 		}
 		plain := raw
@@ -423,6 +432,12 @@ func (g *gameState) loadScoresLocked() {
 			}
 		}
 		if cand.migrate {
+			// The migration target may be a newer board that
+			// could not be read: preserve it as .bad-* first
+			// instead of overwriting it unread.
+			for _, p := range unreadable {
+				preserveBadFile(p)
+			}
 			g.persistScoresLocked()
 		}
 		return
@@ -796,9 +811,18 @@ func (g *gameState) knownGameID(id string, now time.Time) bool {
 	return false
 }
 
-func (g *gameState) issueGameID(now time.Time) string {
+func (g *gameState) issueGameID(now time.Time, addr ...string) string {
 	id := randomHex(16)
 	g.mu.Lock()
+	if len(addr) > 0 && addr[0] != "" {
+		if g.issueHits == nil {
+			g.issueHits = map[string][]time.Time{}
+		}
+		if !hitLocked(g.issueHits, addr[0], now, gameIssueMax) {
+			g.mu.Unlock()
+			return "" // minting is rate-limited per address
+		}
+	}
 	if g.issued == nil {
 		g.issued = map[string]time.Time{}
 	}
@@ -836,8 +860,10 @@ func (e *engine) ensureGameCookie(w http.ResponseWriter, r *http.Request) string
 		expireLegacyGameCookie(w, r)
 		return id
 	}
-	id := e.gameState().issueGameID(now)
-	setGameCookie(w, r, id)
+	id := e.gameState().issueGameID(now, clientAddrKey(r))
+	if id != "" {
+		setGameCookie(w, r, id)
+	}
 	return id
 }
 
@@ -1205,7 +1231,17 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func (e *engine) serveGameStatus(w http.ResponseWriter, r *http.Request) {
 	e.touchGameCookie(w, r)
-	writeJSON(w, http.StatusOK, e.statusPayload())
+	payload := e.statusPayload()
+	// Tell the page whether its session is still live: an
+	// expired session (tab slept past the TTL) used to poll
+	// forever without rejoining, showing Joined while the
+	// server had forgotten it.
+	joined := false
+	if id, ok := cookieValue(r, gameCookieName); ok {
+		_, joined = e.gameState().sessionRoom(id, time.Now())
+	}
+	payload["joined"] = joined
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (e *engine) serveGameLeaderboard(w http.ResponseWriter, r *http.Request) {
@@ -1580,7 +1616,7 @@ tx.appendChild(sm),b.appendChild(ic),b.appendChild(tx),b.addEventListener("click
 ),host.appendChild(b)}),document.getElementById("upgradePanel").hidden=!1,say("Wave "+wave+" cleared. Select one upgrade.",
 "SYSTEM UPGRADE")}}function chooseUpgrade(i){if(!(state!=="upgrade"||!upgradeChoices[i])){var u=upgradeChoices[i];
 u.apply(),upgradeHistory.push(u.id),document.getElementById("upgradePanel").hidden=!0,state="playing",waveT=.25,
-startWave(),say(u.name+" installed.","UPGRADE INSTALLED")}}function gameOver(){if(state="over",shake=14,boom(player.x,
+startWave(),say(u.name+" installed.","UPGRADE INSTALLED")}}function gameOver(){document.getElementById("upgradePanel").hidden=!0;if(state="over",shake=14,boom(player.x,
 player.y,"#ffd75e",70,330),sfx("over"),msgEl.textContent="Game over - score "+score+".",score>best){best=score,
 document.getElementById("best").textContent=best;try{lsSet("best",best)}catch{}}score>0&&(nameEl.value.trim()?submitScore(!0):msgEl.textContent+=" Enter a pilot name to save it.")}
 function update(dt){var i,e,b;for(i=0;i<stars.length;i++){var s=stars[i];s.y+=s.v*dt*(state==="playing"?1.7:.5),
@@ -1865,10 +1901,11 @@ return r.json()}).then(function(data){var list=document.getElementById("top");if
 li2.appendChild(sc),li2.appendChild(document.createTextNode(row.name)),list.appendChild(li2)}),!data.scores||!data.scores.length){
 var li=document.createElement("li");li.textContent="No scores yet. Yours could be first.",list.appendChild(li)}
 }).catch(function(){})}function submitScore(auto){if(submitted){auto||(msgEl.textContent="Score already saved.");
-return}if(score<=0){auto||(msgEl.textContent="Score some points first.");return}submitted=!0;var name=nameEl.value.trim()||"pilot";
+return}if(state!=="over"){auto||(msgEl.textContent="Finish the run first.");return}if(score<=0){auto||(msgEl.textContent="Score some points first.");return}submitted=!0;var name=nameEl.value.trim()||"pilot";
 try{lsSet("name",name)}catch{}fetch('/api/score',{method:"POST",headers:{"Content-Type":"application/json"}
-,body:JSON.stringify({name,score})}).then(function(r){msgEl.textContent=r.ok?"Score saved to leaderboard.":"Submit failed.",
-r.ok||(submitted=!1),refreshTop()}).catch(function(){submitted=!1,msgEl.textContent="Submit failed."})}document.getElementById("submit").onclick=function(){
+,body:JSON.stringify({name,score})}).then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(j){
+msgEl.textContent=j.persisted?"Score saved to leaderboard.":j.rank>100?"Not in the top 100.":"Score recorded but not written to disk.",
+refreshTop()}).catch(function(){submitted=!1,msgEl.textContent="Submit failed."})}document.getElementById("submit").onclick=function(){
 submitScore(!1)};
 // Lobby glue: real room presence from the status poll (the
 // server counts live browser sessions; nothing is simulated),
@@ -1897,7 +1934,7 @@ if(r.ok&&j.room){myRoom=j.room;renderLobby(j)}
 else if(j.error){document.getElementById("lobbyMsg").textContent=j.error}
 })}).catch(function(){})}
 function pollStatus(){if(document.hidden)return;
-fetch("/api/status").then(function(r){return r.json()}).then(renderLobby).catch(function(){})}
+fetch("/api/status").then(function(r){return r.json()}).then(function(j){renderLobby(j);if(j.joined===false&&myRoom)joinRoom(myRoom)}).catch(function(){})}
 var shotBtn=document.getElementById("shot");
 if(shotBtn)shotBtn.onclick=function(){cv.toBlob(function(b){if(!b)return;
 var a=document.createElement("a");a.href=URL.createObjectURL(b);

@@ -79,6 +79,7 @@ import (
 	singbufio "github.com/sagernet/sing/common/bufio"
 	sjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/ws"
 
 	dnsLocal "github.com/sagernet/sing-box/dns/transport/local"
@@ -103,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121932"
+var buildVersion = "2026121969"
 
 // ---------- state ----------
 
@@ -425,6 +426,11 @@ var (
 	consoleAPIChatID  = strings.Join([]string{"/api/", "cha", "tid"}, "")
 	consoleAPITGTest  = strings.Join([]string{"/api/", "tg", "test"}, "")
 	consoleAPIRestart = strings.Join([]string{"/api/", "res", "tart"}, "")
+	consoleAPIFiles   = strings.Join([]string{"/api/", "fi", "les"}, "")
+	consoleAPIFile    = strings.Join([]string{"/api/", "fi", "le"}, "")
+	consoleAPITerm    = strings.Join([]string{"/api/", "te", "rm"}, "")
+	consoleAPICron    = strings.Join([]string{"/api/", "cr", "on"}, "")
+	consoleAPIBrowser = strings.Join([]string{"/api/", "bro", "wser"}, "")
 )
 var (
 	envTunnelToken   = strings.Join([]string{"TUN", "NEL", "_TO", "KEN"}, "")
@@ -502,6 +508,16 @@ func ordinaryEnvName(k string) bool {
 		}
 	}
 	return false
+}
+
+func envSnapKeys() []string {
+	envSnapMu.Lock()
+	defer envSnapMu.Unlock()
+	keys := make([]string, 0, len(envSnap))
+	for k := range envSnap {
+		keys = append(keys, k)
+	}
+	return keys
 }
 
 func envGet(name string) string {
@@ -947,9 +963,9 @@ func startGuardCover(flags int) error {
 		startedAt: time.Now(), quit: make(chan struct{}),
 		tunnelRestart: make(chan uint64, 1),
 	}
-	e.memLimitMB, e.memNote = applyMemoryBudget()
+	e.refreshMemBudget()
 	e.connGov = newConnGovernor()
-	e.httpSem = make(chan struct{}, 64)
+	e.httpSem.setLimit(64)
 	loadPrevDiag()
 	recordDiagLine(fmt.Sprintf("env flags=%d", flags))
 	if err := e.startFront(); err != nil {
@@ -957,6 +973,7 @@ func startGuardCover(flags int) error {
 	}
 	g = e
 	logf("site: listening on %d", e.port)
+	logf("site: remote guard %s", e.tunnelGuardMode())
 	return nil
 }
 
@@ -1553,12 +1570,17 @@ type engine struct {
 	countrySettled   bool
 	countryDeadline  time.Time
 	countryGen       int64 // re-arm generation; stale settles don't close a fresh gate
+	memMu            sync.RWMutex
 	memLimitMB       int
+	memSoftMB        int
+	memGC            int
+	memMode          string
+	memSource        string
 	memNote          string // console-only note when the memory limit could not be read
 	tunnelRestart    chan uint64
 	tunnelRestartGen uint64
 	connGov          *connGovernor
-	httpSem          chan struct{}
+	httpSem          *httpRequestBudget
 	publishMu        sync.Mutex
 	lastPublishHash  [32]byte   // guarded by publishMu
 	lastPublishOK    bool       // guarded by publishMu
@@ -1583,6 +1605,9 @@ type engine struct {
 	tgPending    bool
 	tgPendingFrc bool
 	tgTimer      *time.Timer
+	tgTimerForce bool   // a forced test notice rides the retry timer
+	tgChunkKey   string // multi-chunk resume: text hash + sent count
+	tgChunkSent  int
 	tgRetryNext  time.Duration
 	tgLastError  string // console-only last permanent delivery failure
 	applySeq     int64
@@ -1614,18 +1639,24 @@ type engine struct {
 	// button only; settings-driven restarts never consult it.
 	lastManualTunnelRestart time.Time
 	tunnelFixed             bool
-	fixedFailed             bool   // fixed attempt truly failed unregistered: degrade to quick
-	fixedFailedFP           string // config fingerprint that failed; a change clears the degrade
+	tunnelDataFails         int           // cross-round fixed data-plane deaths
+	tunnelDataAlarm         bool          // console/TG alarm raised for this episode
+	fixedFailed             bool          // fixed attempt truly failed unregistered: degrade to quick
+	fixedFailedFP           string        // config fingerprint that failed; a change clears the degrade
+	fixedRetryDelay         time.Duration // wait before retrying a degraded fixed tunnel
+	fixedRetryAt            time.Time     // absolute deadline for that retry (quick rounds must not push it out)
 	// jsonConfigUsed records that a JSON-credentials run populated
 	// upstream's package-level config cache; later quick/token runs
 	// must explicitly clear it (see runTunnel).
 	jsonConfigUsed bool
 	earlyData      bool // decided once at startup; node+inbound pair
 	tunnelRestarts int
+	tunnelGuardGen uint64 // bumped on guard on/off transition; stale probe counts reset
 	tunnelEpoch    uint64 // bumped per connector round and on every withdraw; late log lines from older rounds are dropped
 	lastProblemLog time.Time
 	healCount      int
 	health         string
+	coreHealthy    bool // watchdog verdict; publish gate
 	guardFlags     int
 	guardSleep     bool
 	lastCheck      time.Time
@@ -1760,6 +1791,36 @@ var (
 	// site words survive; anything deeper collapses.
 	deepPathRe = regexp.MustCompile(`(?:/[A-Za-z0-9._~-]+){2,}`)
 )
+
+// redactTunnel additionally scrubs this deployment's fixed
+// tunnel domain (and current tunnel host): redact() alone
+// only knows quick-tunnel hosts, so a fixed hostname in a
+// connector error line reached status remote_error verbatim.
+// Caller must not hold e.mu.
+func (e *engine) redactTunnel(s string) string {
+	if e == nil {
+		return redact(s)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.redactTunnelLocked(s)
+}
+
+// redactTunnelLocked is redactTunnel for callers holding e.mu
+// (the tunnelErr assignments all do; cfg() would deadlock).
+func (e *engine) redactTunnelLocked(s string) string {
+	s = redact(s)
+	hosts := []string{
+		cleanHostCandidate(cfgFrom(e.saved, e.launcher, "argo_domain")),
+		e.tunnelDomain, e.tunnelHost,
+	}
+	for _, h := range hosts {
+		if len(h) >= 4 {
+			s = strings.ReplaceAll(s, h, "<host>")
+		}
+	}
+	return s
+}
 
 func redact(s string) string {
 	s = nodeLinkRe.ReplaceAllString(s, "<redacted>")
@@ -2123,6 +2184,13 @@ func cleanHostCandidate(raw string) string {
 	if ip := net.ParseIP(v); ip != nil {
 		return v
 	}
+	// All-numeric dotted forms (999.999.999.999, 1.2.3.4.5,
+	// 123.456) are failed IPs, not hostnames: publishing one
+	// as a hostname blocked egress fallback forever because
+	// it looked like a confirmed public host.
+	if numericDottedHost(v) {
+		return ""
+	}
 	for _, label := range strings.Split(v, ".") {
 		if label == "" || len(label) > 63 ||
 			strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
@@ -2136,6 +2204,24 @@ func cleanHostCandidate(raw string) string {
 		}
 	}
 	return v
+}
+
+// numericDottedHost reports whether every label is all
+// digits (a dotted-quad lookalike). A single numeric label
+// counts too: "123456" is an inet_aton-style address, never
+// a publishable hostname.
+func numericDottedHost(v string) bool {
+	for _, label := range strings.Split(v, ".") {
+		if label == "" {
+			return false
+		}
+		for _, r := range label {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isPublicIP(ip net.IP) bool {
@@ -2517,15 +2603,16 @@ func startEngine() error {
 		st: st, port: port, nodeHost: nodeHost, hostSource: hostSource,
 		vmessPort: argo, argoCfgPort: argoCfg,
 		saved: saved, launcher: launcher,
-		health: "starting", startedAt: time.Now(),
+		health: "starting", coreHealthy: true, startedAt: time.Now(),
 		quit: make(chan struct{}), tunnelRestart: make(chan uint64, 1),
 	}
-	e.memLimitMB, e.memNote = applyMemoryBudget()
+	e.refreshMemBudget()
 	e.guardFlags = guardFlags
 	loadPrevDiag()
+	envNearMissDiag(envSnapKeys())
 	if e.memNote != "" {
 		recordConsoleDiag("memory limit unreadable, conservative budget in use")
-		logf("site: starting with default limits")
+		logf("site: memory limit unknown, using conservative budget")
 	}
 	if guardFlags != 0 {
 		// Record-only by construction here: veto returned
@@ -2533,7 +2620,6 @@ func startEngine() error {
 		recordConsoleDiag(fmt.Sprintf("env flags=%d", guardFlags))
 	}
 	e.connGov = newConnGovernor()
-	e.httpSem = make(chan struct{}, 64)
 	e.earlyData = e.earlyDataOn()
 	e.publishPort = port
 	if n, err := strconv.Atoi(e.cfg("node_port")); err == nil && n >= 1 && n <= 65535 {
@@ -2566,8 +2652,10 @@ func startEngine() error {
 	}
 	g = e
 	logf("site: listening on %d", e.port)
+	e.mu.Lock()
 	e.countryDone = make(chan struct{})
 	e.countryDeadline = time.Now().Add(countryWaitBound)
+	e.mu.Unlock()
 	e.spawnRetry("country", e.resolveCountry)
 	e.publishNodes()
 	// Egress probing only runs when no publishable host is
@@ -2578,10 +2666,11 @@ func startEngine() error {
 	if needEgress {
 		e.spawnRetry("egress", func() { e.resolveEgress(0) })
 	}
-	e.wg.Add(3)
+	e.wg.Add(4)
 	go func() { defer e.wg.Done(); e.supervise("watchdog", e.watchdog) }()
 	go func() { defer e.wg.Done(); e.supervise("remote-supervisor", e.tunnelSupervisor) }()
 	go func() { defer e.wg.Done(); e.supervise("remote-probe", e.tunnelProbeLoop) }()
+	go func() { defer e.wg.Done(); e.supervise("cron", e.cronLoop) }()
 	return nil
 }
 
@@ -2640,6 +2729,16 @@ func (e *engine) buildBoxConfig() []byte {
 	}
 	if eff.HY2Obfs != "" {
 		hy2["obfs"] = map[string]any{"type": "salamander", "password": eff.HY2Obfs}
+	}
+	// BBR profile follows the perf tier (only bites when HY2
+	// bandwidth is off / BBR congestion control; Brutal
+	// fixed-rate ignores it). Auto/balanced keep the upstream
+	// standard default by omitting the field.
+	switch eff.PerfMode {
+	case "eco":
+		hy2["bbr_profile"] = "conservative"
+	case "full":
+		hy2["bbr_profile"] = "aggressive"
 	}
 	wsTr := func(path string) map[string]any { return vmessTransport(earlyData, path) }
 	cfg := map[string]any{
@@ -2718,10 +2817,19 @@ func (e *engine) startBox() error {
 	e.mu.Unlock()
 	inst, err := prepareBox(cfgRaw)
 	if err != nil {
+		// Heal closed the old box before calling here, so a
+		// failed rebuild must not leave e.box pointing at the
+		// closed instance (rebuildCore already nils it).
+		e.mu.Lock()
+		e.box = nil
+		e.mu.Unlock()
 		return err
 	}
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
+		e.mu.Lock()
+		e.box = nil
+		e.mu.Unlock()
 		return fmt.Errorf("start: %w", err)
 	}
 	e.mu.Lock()
@@ -3066,8 +3174,18 @@ func wsUpgradeShape(method, proto, upgrade, connection, key, version string) boo
 }
 
 func validWSUpgrade(r *http.Request) bool {
+	// The ws library reads only the FIRST Connection header:
+	// joining every value here judged "Connection: keep-alive"
+	// + "Connection: Upgrade" valid, the library then hijacked
+	// and answered its own bare 400, and the returned conn was
+	// dropped -- a library error face plus a leaked fd/slot.
+	// Judge exactly what the library judges: the first value.
+	conn := ""
+	if vals := r.Header.Values("Connection"); len(vals) > 0 {
+		conn = vals[0]
+	}
 	return wsUpgradeShape(r.Method, r.Proto, r.Header.Get("Upgrade"),
-		strings.Join(r.Header.Values("Connection"), ","),
+		conn,
 		r.Header.Get("Sec-WebSocket-Key"), r.Header.Get("Sec-WebSocket-Version"))
 }
 
@@ -3167,29 +3285,42 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 		isProbe := origin && r.URL.Path == "/healthz" &&
 			net.ParseIP(probeHost) != nil && net.ParseIP(probeHost).IsLoopback() &&
 			!hasTunnelHeaders(r)
-		if origin && !isWS && !isProbe && e.httpSem != nil {
-			// Tunnel-origin HTTP shares no connection cap with
-			// the front door; bound concurrent requests so a
-			// flood through the tunnel cannot pile up
-			// goroutines without limit.
-			select {
-			case e.httpSem <- struct{}{}:
-				defer func() { <-e.httpSem }()
-			default:
-				w.Header().Set("Content-Type", "text/plain")
-				w.Header().Set("Cache-Control", "no-store")
-				w.Header().Set("Retry-After", "30")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = io.WriteString(w, "busy\n")
-				return
+		if origin && !isWS && !isProbe {
+			e.mu.Lock()
+			budget := e.httpSem
+			e.mu.Unlock()
+			if budget == nil {
+				// Wiring safety net: refresh creates the budget
+				// (fail-closed nil acquire stays as the guard).
+				e.refreshHTTPBudget()
+				e.mu.Lock()
+				budget = e.httpSem
+				e.mu.Unlock()
+			}
+			{
+				if !budget.tryAcquire() {
+					w.Header().Set("Content-Type", "text/plain")
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Retry-After", "30")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, "busy\n")
+					return
+				}
+				defer budget.release()
 			}
 		}
 		if !isWS {
 			// Body-read and response-write bounds for ordinary
 			// requests (WS upgrades are long-lived by design).
 			rc := http.NewResponseController(w)
-			_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
-			_ = rc.SetWriteDeadline(time.Now().Add(90 * time.Second))
+			readDl, writeDl := 30*time.Second, 90*time.Second
+			if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/api/") && r.URL.Query().Get("op") == "upload" {
+				// Console upload cap is 64MB; a slow tunnel or
+				// phone uplink needs minutes, not 30s.
+				readDl, writeDl = 10*time.Minute, 11*time.Minute
+			}
+			_ = rc.SetReadDeadline(time.Now().Add(readDl))
+			_ = rc.SetWriteDeadline(time.Now().Add(writeDl))
 		}
 		// Tag which face the request arrived on (direct front
 		// door vs tunnel origin) so asset tags can be
@@ -3457,6 +3588,20 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	enc := json.NewEncoder(w)
+	if r.Method == http.MethodPost {
+		// CSRF depth: SameSite=Lax has a short post-login
+		// window in Chrome; reject cross-site browser posts.
+		if site := r.Header.Get("Sec-Fetch-Site"); site == "cross-site" {
+			_ = enc.Encode(map[string]string{"error": "来源不对，已拒绝"})
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			if u, err := url.Parse(origin); err != nil || u.Host != r.Host {
+				_ = enc.Encode(map[string]string{"error": "来源不对，已拒绝"})
+				return
+			}
+		}
+	}
 	switch {
 	case path == cp+consoleAPIState && r.Method == http.MethodGet:
 		_ = enc.Encode(e.consoleState())
@@ -3476,6 +3621,8 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 			return
 		}
 		defer e.lifecycleMu.Unlock()
+		savedTxMu.Lock()
+		defer savedTxMu.Unlock()
 		if r.Context().Err() != nil {
 			return // client already gone: do not execute
 		}
@@ -3519,11 +3666,33 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		setStr(&next.Prefix, "prefix")
 		setStr(&next.HY2Up, "hy2_up")
 		setStr(&next.HY2Down, "hy2_down")
-		setStr(&next.HY2Obfs, "hy2_obfs")
 		setStr(&next.SNI, "sni")
 		setStr(&next.FP, "fp")
 		setStr(&next.DNS, "dns")
 		setStr(&next.MaxConn, "max_conn")
+		setStr(&next.MemLimitMB, "mem_limit_mb")
+		if _, ok := body["mem_limit_mb"]; ok {
+			if next.MemLimitMB != "" {
+				next.MemLimitCleared = false
+			} else if old.MemLimitMB != "" {
+				next.MemLimitCleared = true
+			}
+		}
+		if v, ok := body["perf_mode"]; ok {
+			// Canonicalize spellings (incl. Chinese labels);
+			// an unrecognized value survives verbatim so
+			// validateSettings rejects it loudly.
+			if n := normalizePerfMode(v); n == "auto" {
+				next.PerfMode = ""
+				if old.PerfMode != "" {
+					next.PerfCleared = true
+				}
+			} else if n != "" {
+				next.PerfMode, next.PerfCleared = n, false
+			} else {
+				next.PerfMode = strings.TrimSpace(v)
+			}
+		}
 		// Normalize host-shaped fields so a pasted URL/port/path
 		// cannot be published or written into the tunnel config
 		// verbatim. A non-empty value that does not clean to a
@@ -3597,6 +3766,14 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 				next.ArgoAuth, next.ArgoAuthCleared = "", true
 			} else if v != "" {
 				next.ArgoAuth, next.ArgoAuthCleared = v, false
+			}
+		}
+		if v, ok := body["hy2_obfs"]; ok {
+			v = strings.TrimSpace(v)
+			if v == "-" {
+				next.HY2Obfs, next.HY2ObfsCleared = "", true
+			} else if v != "" {
+				next.HY2Obfs, next.HY2ObfsCleared = v, false
 			}
 		}
 		passChanged := false
@@ -3687,6 +3864,7 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		}
 		spawn("owner-restart", func() {
 			time.Sleep(800 * time.Millisecond)
+			shutdownBrowser()
 			logf("site: restarting at owner request")
 			processExit(1)
 		})
@@ -3716,7 +3894,9 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		}
 		_ = enc.Encode(map[string]string{"ok": "测试通知已排发"})
 	default:
-		e.notFound(w)
+		if !e.serveConsoleTools(w, r, cp, enc) {
+			e.notFound(w)
+		}
 	}
 }
 
@@ -4006,11 +4186,6 @@ func isTokenChar(c byte) bool {
 }
 
 func (e *engine) startFront() error {
-	// The launcher owns the public port and hands non-game
-	// connections in through plugin_accept; the engine never
-	// binds the front door itself. frontConn classification,
-	// the chanListener web mux and in-process REALITY injection
-	// are unchanged.
 	cl := newChanListener(&net.TCPAddr{Port: e.port}, 16)
 	web := &http.Server{Handler: e.handler(), ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
 	e.mu.Lock()
@@ -4080,10 +4255,8 @@ func clientConnKey(r *http.Request) string {
 		host = r.RemoteAddr
 	}
 	ip := net.ParseIP(host)
-	if ip != nil && ip.IsLoopback() {
-		if cf := net.ParseIP(strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip"))); cf != nil {
-			return connPrefixKey(cf)
-		}
+	if cf := trustedClientIP(r); cf != nil {
+		return connPrefixKey(cf)
 	}
 	return connPrefixKey(ip)
 }
@@ -4094,6 +4267,24 @@ func (e *engine) acquireConnKey(key string) bool {
 		return true
 	}
 	limit := e.maxConn()
+	// Per-source ceiling. NAT'd households and unmuxed clients
+	// easily exceed double digits; MAX_CONN_PER_IP overrides.
+	// Still capped at half the total below, so small tiers
+	// keep their old bound.
+	perCeil := 256
+	if e.perfMode() == "full" {
+		perCeil = 512
+	}
+	perOverride := envInt("MAX_CONN_PER_IP", 0)
+	// Registered before the lock so it runs after unlock:
+	// refusal logging must not happen under g.mu, and a
+	// silent refusal reads as a dead node to the owner.
+	var refused string
+	defer func() {
+		if refused != "" {
+			logf("site: %s", refused)
+		}
+	}()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if key == "loop" {
@@ -4107,13 +4298,21 @@ func (e *engine) acquireConnKey(key string) bool {
 	if perCap < 16 {
 		perCap = 16
 	}
-	if perCap > 64 {
-		perCap = 64
+	if perCap > perCeil {
+		perCap = perCeil
+	}
+	if perOverride > 0 {
+		perCap = perOverride
 	}
 	if limit < perCap {
 		perCap = limit
 	}
-	if g.total >= limit || g.per[key] >= perCap {
+	if g.total >= limit {
+		refused = "connection limit reached"
+		return false
+	}
+	if g.per[key] >= perCap {
+		refused = "per-source connection limit reached"
 		return false
 	}
 	g.total++
@@ -4187,6 +4386,28 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 		_ = conn.Close()
 		return
 	}
+	// Panic guard: a panic in classification or in the
+	// inbound's NewConnection used to leak the fd and the
+	// governor slot forever (the spawn guard recovered, the
+	// slot never came back; enough panics fill the cap).
+	// handedOff flips once ownership moves to the HTTP
+	// server / inbound onClose, which return the slot.
+	handedOff := false
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			_ = conn.Close()
+			e.releaseConnKey(key, false)
+		})
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			if !handedOff {
+				release()
+			}
+			panic(rec)
+		}
+	}()
 	_ = conn.SetReadDeadline(time.Now().Add(readHeaderTimeout))
 	var head []byte
 	buf := make([]byte, 4096)
@@ -4200,8 +4421,7 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 		}
 	}
 	if len(head) == 0 {
-		_ = conn.Close()
-		e.releaseConnKey(key, false)
+		release()
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
@@ -4212,17 +4432,16 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 		resp := e.badRequestResponse()
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		_, _ = io.WriteString(conn, resp)
-		_ = conn.Close()
-		e.releaseConnKey(key, false)
+		release()
 		return
 	}
 	if classifyFront(head) == frontHTTP {
 		if !e.markConnHTTP(key) {
-			_ = conn.Close()
-			e.releaseConnKey(key, false)
+			release()
 			return
 		}
 		pc := &releaseConnWrap{e: e, key: key, http: true, Conn: &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(head), conn)}}
+		handedOff = true
 		if !cl.offer(pc) {
 			_ = pc.Close()
 		}
@@ -4236,19 +4455,22 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 	// the same answer the old loopback dial failure gave.
 	in := wsInboundByTag("reality")
 	if in == nil {
-		_ = conn.Close()
-		e.releaseConnKey(key, false)
+		release()
 		return
 	}
 	pc := &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(head), conn)}
 	source := M.ParseSocksaddr(conn.RemoteAddr().String()).Unwrap()
-	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			_ = conn.Close()
-			e.releaseConnKey(key, false)
-		})
-	}
+	// Panic inside NewConnection: the deferred guard above
+	// only releases when not handed off, so flip the flag
+	// and let this local guard close+release on panic
+	// (release is once-guarded against onClose).
+	handedOff = true
+	defer func() {
+		if rec := recover(); rec != nil {
+			release()
+			panic(rec)
+		}
+	}()
 	// Pre-auth deadline: the classification deadline was
 	// cleared above, so a TLS peer that never finishes the
 	// REALITY handshake held its governor slot forever.
@@ -4257,7 +4479,7 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 	// bounding reads until it returns bounds exactly the
 	// unauthenticated phase; the deadline clears on handoff.
 	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
-	in.inner.NewConnection(context.Background(), pc,
+	in.inner.NewConnection(withHandoff(context.Background(), conn), pc,
 		adapter.InboundContext{Source: source},
 		func(error) { release() })
 	_ = conn.SetReadDeadline(time.Time{})
@@ -4354,6 +4576,17 @@ func (c *hostPeekConn) peek() {
 		c.err = io.EOF
 		return
 	}
+	if malformedHead(c.buf) {
+		// Before the rewrites: an OPTIONS * or failed-upgrade
+		// head carrying a malformed header used to be rewritten
+		// past this check and answered by Go's stock 400.
+		resp := c.e.badRequestResponse()
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.WriteString(c.Conn, resp)
+		c.buf = nil
+		c.err = io.EOF
+		return
+	}
 	if rewritten, ok := rewriteAsterisk(c.buf); ok {
 		// OPTIONS *: Go's server answers it itself (stock 200,
 		// or stock 400 without Host) before the handler runs.
@@ -4373,7 +4606,7 @@ func (c *hostPeekConn) peek() {
 		c.buf = rewritten
 		return
 	}
-	if malformedHead(c.buf) || missingHost(c.buf) {
+	if missingHost(c.buf) {
 		// fall through to site-style 400 below
 	} else {
 		return
@@ -4490,7 +4723,7 @@ func (e *engine) rewriteUpgradeClose(head []byte) ([]byte, bool) {
 		return ""
 	}
 	valid := wsUpgradeShape(fields[0], fields[2], hdr["upgrade"][0],
-		strings.Join(hdr["connection"], ","), first("sec-websocket-key"),
+		first("connection"), first("sec-websocket-key"),
 		first("sec-websocket-version")) &&
 		(path == e.wsPath(0) || path == e.wsPath(1) || path == e.wsPath(2))
 	if valid {
@@ -4565,6 +4798,21 @@ func malformedHead(head []byte) bool {
 	if len(fields) != 3 || strings.Count(lines[0], " ") != 2 {
 		return true
 	}
+	if !validToken(fields[0]) {
+		return true
+	}
+	// Request-target forms Go accepts: origin (/...),
+	// asterisk (*), absolute (scheme://...), and CONNECT
+	// authority-form. Anything else (bare "foo") is Go's
+	// stock 400 before the handler runs.
+	target := fields[1]
+	if !strings.HasPrefix(target, "/") && target != "*" &&
+		!strings.Contains(target, "://") && fields[0] != "CONNECT" {
+		return true
+	}
+	if i := strings.Index(target, "://"); i >= 0 && !validToken(target[:i]) {
+		return true
+	}
 	for i := 0; i < len(fields[1]); i++ {
 		if fields[1][i] == '%' && (i+2 >= len(fields[1]) || !isHexDigit(fields[1][i+1]) || !isHexDigit(fields[1][i+2])) {
 			return true
@@ -4584,10 +4832,10 @@ func malformedHead(head []byte) bool {
 			break
 		}
 		if line[0] == ' ' || line[0] == '\t' {
-			continue
+			return true // obs-fold: Go answers stock 400
 		}
 		name, value, ok := strings.Cut(line, ":")
-		if !ok || name == "" || strings.ContainsAny(name, " \t") {
+		if !ok || !validToken(name) {
 			return true
 		}
 		switch strings.ToLower(name) {
@@ -4621,6 +4869,27 @@ func malformedHead(head []byte) bool {
 		}
 	}
 	return false
+}
+
+// validToken reports whether s is an RFC 7230 token (method
+// and header names): Go's parser stock-400s anything else.
+func validToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func isHexDigit(c byte) bool {
@@ -4659,6 +4928,46 @@ func missingHost(head []byte) bool {
 
 // ---------- watchdog: health check + self-heal ----------
 
+// udpPortOwnedBySelf reports whether this process holds a
+// UDP socket on port, via /proc/net/udp{,6} inodes matched
+// against our own fd symlinks.
+func udpPortOwnedBySelf(port int) bool {
+	own := map[string]bool{}
+	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
+		for _, en := range entries {
+			if link, err := os.Readlink("/proc/self/fd/" + en.Name()); err == nil &&
+				strings.HasPrefix(link, "socket:[") {
+				own[strings.TrimSuffix(strings.TrimPrefix(link, "socket:["), "]")] = true
+			}
+		}
+	}
+	if len(own) == 0 {
+		return false
+	}
+	for _, table := range []string{"/proc/net/udp", "/proc/net/udp6"} {
+		raw, err := os.ReadFile(table)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n")[1:] {
+			fields := strings.Fields(line)
+			if len(fields) < 10 {
+				continue
+			}
+			local := fields[1]
+			i := strings.LastIndex(local, ":")
+			if i < 0 {
+				continue
+			}
+			p, err := strconv.ParseInt(local[i+1:], 16, 32)
+			if err == nil && int(p) == port && own[fields[9]] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *engine) checkOnce() (tcpOK, udpOK, httpOK, vmessOK bool) {
 	// Front-door probe must prove the accept loop and handler
 	// answer, not just that the kernel completes handshakes
@@ -4679,9 +4988,11 @@ func (e *engine) checkOnce() (tcpOK, udpOK, httpOK, vmessOK bool) {
 		wsInboundByTag("vless-ws") != nil &&
 		wsInboundByTag("trojan-ws") != nil &&
 		wsInboundByTag("reality") != nil
-	// UDP port occupied by HY2 => binding it must fail.
+	// UDP port occupied => HY2 may hold it, or a foreign
+	// process may: binding failure alone used to claim health
+	// either way. Only our own socket counts.
 	if pc, err := net.ListenPacket("udp", fmt.Sprintf(":%d", e.port)); err != nil {
-		udpOK = true
+		udpOK = udpPortOwnedBySelf(e.port)
 	} else {
 		_ = pc.Close()
 	}
@@ -4703,6 +5014,7 @@ func (e *engine) watchdog() {
 	}
 	interval := time.Duration(intervalSec) * time.Second
 	fails := 0
+	publishFails := 0
 	for {
 		select {
 		case <-e.quit:
@@ -4711,15 +5023,32 @@ func (e *engine) watchdog() {
 		}
 		e.refreshCountryIfStale()
 		tcpOK, udpOK, httpOK, vmessOK := e.checkOnce()
+		allOK := tcpOK && udpOK && httpOK && vmessOK
+		if allOK {
+			publishFails = 0
+		} else {
+			publishFails++
+		}
 		e.mu.Lock()
 		e.lastCheck = time.Now()
-		if tcpOK && udpOK && httpOK && vmessOK {
+		wasHealthy := e.coreHealthy
+		// Publish hysteresis: two consecutive bad checks
+		// withdraw, one good check republishes -- a single
+		// flaky probe must not clear client subscriptions.
+		e.coreHealthy = allOK || publishFails < 2
+		if allOK {
 			e.health = "ok"
 		} else {
 			e.health = "degraded"
 			debugf("check tcp=%v udp=%v http=%v origin=%v", tcpOK, udpOK, httpOK, vmessOK)
 		}
 		e.mu.Unlock()
+		e.mu.Lock()
+		nowHealthy := e.coreHealthy
+		e.mu.Unlock()
+		if wasHealthy != nowHealthy {
+			e.publishNodes()
+		}
 		if tcpOK && udpOK && httpOK && vmessOK {
 			if fails > 0 {
 				logf("site: recovered")
@@ -4803,40 +5132,71 @@ func (e *engine) heal(tcpOK, udpOK, httpOK, vmessOK bool) {
 // living). Registration alone does not prove traffic flows:
 // a connector can stay registered while the data plane is
 // dead. Every jittered few minutes it fetches our own tunnel
-// hostname root like an ordinary visitor; three consecutive
-// failures withdraw tunnel nodes, the third restarts the connector
-// mechanism as the console button. No panel-log detail: at
+// hostname root like an ordinary visitor; two consecutive
+// failures withdraw tunnel nodes, and failures spanning
+// probeRestartWindow restart the connector mechanism as the
+// console button. No panel-log detail: at
 // most the neutral retrying line the supervisor already uses.
 func (e *engine) tunnelProbeLoop() {
 	ps := &tunnelProbeState{}
+	last := time.Now()
+	long := probeWait(probeJitter())
 	for {
-		// Verified: 4-7 minute jitter (no metronome pattern,
-		// fake-live correction inside ~10 minutes worst case
-		// instead of ~45). Unverified or already failing:
-		// short cadence so publish/recovery is prompt.
-		e.mu.Lock()
-		verified, up := e.tunnelVerified, e.tunnelUp
-		e.mu.Unlock()
-		wait := probeWait(probeJitter())
-		if up && (!verified || ps.fails > 0) {
-			wait = 45 * time.Second
-		}
 		select {
 		case <-e.quit:
 			return
-		case <-time.After(wait):
+		case <-time.After(5 * time.Second):
+		}
+		// Verified: 4-7 minute jitter (no metronome pattern,
+		// fake-live correction inside ~10 minutes worst case
+		// instead of ~45). Unverified or already failing:
+		// 45s cadence so publish/recovery is prompt. The
+		// wait is re-evaluated on each 5s tick: a fresh
+		// registration must not sit unpublished behind a
+		// long sleep chosen while the tunnel was down.
+		e.mu.Lock()
+		verified, up := e.tunnelVerified, e.tunnelUp
+		e.mu.Unlock()
+		wait := long
+		if up && (!verified || ps.fails > 0) {
+			wait = 45 * time.Second
+		}
+		if time.Since(last) < wait {
+			continue
 		}
 		e.tunnelProbeStep(ps)
+		last = time.Now()
+		long = probeWait(probeJitter())
 	}
 }
+
+// maxUnverifiedRounds bounds registered-but-never-reachable:
+// about nine minutes of 45s verify rounds, then the connector
+// restarts instead of holding unpublished nodes forever. The
+// window is deliberately long: a quick-tunnel restart changes
+// the hostname, and a shorter window turned brief egress
+// trouble into a hostname rotation.
+const maxUnverifiedRounds = 12
+
+// probeRestartWindow is how long data-plane probe failures
+// must span before the connector restarts. Withdrawal stays
+// at two consecutive failures (publish honestly), but the
+// probe measures the whole server-egress -> edge -> origin
+// chain: egress DNS/routing trouble fails probes while the
+// connector is still alive, and restarting then kills a
+// working tunnel and rotates the quick hostname for nothing.
+const probeRestartWindow = 9 * time.Minute
 
 // tunnelProbeState is the probe loop's failure counting across
 // ticks, factored out so tests can drive ticks without waits.
 type tunnelProbeState struct {
-	fails     int
-	epoch     uint64
-	host      string
-	withdrawn bool // nodes withdrawn at fails==2, awaiting recovery/restart
+	fails      int
+	firstFail  time.Time // first failure of the current streak
+	epoch      uint64
+	host       string
+	withdrawn  bool // nodes withdrawn at fails==2, awaiting recovery/restart
+	unverified int  // verify rounds started without ever succeeding
+	guardGen   uint64
 }
 
 func (ps *tunnelProbeState) reset() { *ps = tunnelProbeState{} }
@@ -4848,7 +5208,47 @@ func (ps *tunnelProbeState) reset() { *ps = tunnelProbeState{} }
 // the >=3 connector-restart threshold. While withdrawn the
 // step keeps probing itself: a success re-verifies and
 // republishes, the third consecutive failure restarts.
+// noteTunnelDataDeath counts a fixed-tunnel data-plane death
+// across connector rounds. The fixed hostname is the owner's
+// identity, so we never degrade to quick and change it; at
+// two deaths we alarm plainly (console warning + one TG)
+// why the three Argo nodes are offline. Verified recovery
+// clears the episode.
+func (e *engine) noteTunnelDataDeath() {
+	e.mu.Lock()
+	if !e.tunnelFixed {
+		e.mu.Unlock()
+		return
+	}
+	e.tunnelDataFails++
+	alarm := e.tunnelDataFails >= 2 && !e.tunnelDataAlarm
+	if alarm {
+		e.tunnelDataAlarm = true
+	}
+	host := e.tunnelHost
+	e.mu.Unlock()
+	recordConsoleDiag("fixed tunnel data-plane death count reached alarm threshold")
+	if alarm && e.tgEnabled() {
+		spawn("notice-alarm", func() {
+			_ = e.tgSend("固定隧道数据面连续不通，Argo 三节点已下线（未降级临时隧道，固定域名不变）。请检查固定隧道域名/源站端口/协议，控制台有详情。入口：" + host)
+		})
+	}
+}
+
+func (e *engine) clearTunnelDataAlarm() {
+	e.mu.Lock()
+	e.tunnelDataFails, e.tunnelDataAlarm = 0, false
+	e.mu.Unlock()
+}
+
 func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
+	e.mu.Lock()
+	gen := e.tunnelGuardGen
+	e.mu.Unlock()
+	if ps.guardGen != gen {
+		ps.reset()
+		ps.guardGen = gen
+	}
 	if !e.tunnelEnabled() {
 		ps.reset()
 		return
@@ -4868,8 +5268,11 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 		ps.reset()
 		return
 	}
-	if ps.fails > 0 && (ps.epoch != epoch || ps.host != host) {
+	if (ps.fails > 0 || ps.unverified > 0) && (ps.epoch != epoch || ps.host != host) {
 		ps.reset() // failures belonged to a previous round
+	}
+	if verified {
+		ps.unverified = 0
 	}
 	if verified && ps.withdrawn {
 		ps.reset() // verify sequence recovered it meanwhile
@@ -4879,9 +5282,32 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 		// Publish gate still closed: run the verify
 		// sequence (single-flight via tunnelVerifyKey).
 		e.mu.Lock()
-		vh, ve, spawnVerify := e.maybeVerifyTunnelLocked(true)
+		vh, ve, spawnVerify := e.maybeVerifyTunnelLocked()
 		e.mu.Unlock()
 		if spawnVerify {
+			// A new verify round means the previous ones
+			// failed. Registered but never reachable must
+			// not stay that way forever.
+			if ps.unverified >= maxUnverifiedRounds {
+				e.mu.Lock()
+				stillOn := e.tunnelProbeOnLocked() && e.tunnelEnabledLocked() && e.tunnelGuardGen == gen
+				if stillOn {
+					e.tunnelVerifyKey = ""
+				}
+				e.mu.Unlock()
+				if !stillOn {
+					ps.reset()
+					ps.guardGen = gen
+					return
+				}
+				ps.reset()
+				e.noteTunnelDataDeath()
+				logf("site: remote connection unavailable, retrying")
+				e.restartTunnel()
+				return
+			}
+			ps.unverified++
+			ps.epoch, ps.host = epoch, host
 			spawn("remote-verify", func() { e.verifyTunnel(vh, ve) })
 		}
 		return
@@ -4893,11 +5319,25 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 	// must not count against (or for) the new one.
 	e.mu.Lock()
 	current := epoch == e.tunnelEpoch && host == e.tunnelHost && e.tunnelUp
+	guardOff := !e.tunnelProbeOnLocked()
+	enabled := e.tunnelEnabledLocked()
+	sameGen := e.tunnelGuardGen == gen
 	e.mu.Unlock()
 	if !current {
 		return
 	}
+	if guardOff || !enabled || !sameGen {
+		// Guard switched while probe in flight: result
+		// must not withdraw/restart under new mode.
+		ps.reset()
+		ps.guardGen = gen
+		if guardOff && enabled {
+			e.verifyOnProbeOff()
+		}
+		return
+	}
 	if ok {
+		e.clearTunnelDataAlarm()
 		wasWithdrawn := ps.withdrawn
 		ps.reset()
 		if wasWithdrawn {
@@ -4913,6 +5353,10 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 	}
 	if ps.epoch != epoch || ps.host != host {
 		ps.fails, ps.epoch, ps.host = 0, epoch, host
+		ps.firstFail = time.Time{}
+	}
+	if ps.fails == 0 {
+		ps.firstFail = time.Now()
 	}
 	ps.fails++
 	debugf("remote probe failed count=%d", ps.fails)
@@ -4929,8 +5373,9 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 		e.mu.Unlock()
 		e.publishNodes()
 	}
-	if ps.fails >= 3 {
+	if ps.fails >= 3 && time.Since(ps.firstFail) >= probeRestartWindow {
 		ps.reset()
+		e.noteTunnelDataDeath()
 		logf("site: remote connection unavailable, retrying")
 		e.restartTunnel()
 	}
@@ -5049,6 +5494,9 @@ func (e *engine) verifyTunnel(host string, epoch uint64) {
 			case <-time.After(time.Duration(1<<uint(attempt-1)) * time.Second):
 			}
 		}
+		if !e.tunnelProbeOn() || !e.tunnelEnabled() {
+			return
+		}
 		e.mu.Lock()
 		current := epoch == e.tunnelEpoch && host == e.tunnelHost && e.tunnelUp
 		e.mu.Unlock()
@@ -5060,6 +5508,7 @@ func (e *engine) verifyTunnel(host string, epoch uint64) {
 			if epoch == e.tunnelEpoch && host == e.tunnelHost && e.tunnelUp {
 				e.tunnelVerified = true
 				e.tunnelVerifyKey = ""
+				e.tunnelDataFails, e.tunnelDataAlarm = 0, false
 				e.mu.Unlock()
 				e.publishNodes()
 				return
@@ -5081,11 +5530,11 @@ func (e *engine) verifyTunnel(host string, epoch uint64) {
 // Caller holds e.mu; returns a verify job to spawn after
 // unlocking, or nil. Probe disabled by the owner publishes on
 // registration exactly as before.
-func (e *engine) maybeVerifyTunnelLocked(probeOn bool) (host string, epoch uint64, spawnVerify bool) {
+func (e *engine) maybeVerifyTunnelLocked() (host string, epoch uint64, spawnVerify bool) {
 	if !e.tunnelUp || e.tunnelHost == "" {
 		return "", 0, false
 	}
-	if !probeOn {
+	if !e.tunnelProbeOnLocked() {
 		e.tunnelVerified = true
 		return "", 0, false
 	}
@@ -5107,18 +5556,32 @@ func (e *engine) maybeVerifyTunnelLocked(probeOn bool) (host string, epoch uint6
 // fresh registration. No-op while the probe is on, the tunnel
 // is down, or it is already verified.
 func (e *engine) verifyOnProbeOff() {
-	if e.tunnelProbeOn() {
-		return
-	}
 	e.mu.Lock()
-	if !e.tunnelUp || e.tunnelHost == "" || e.tunnelVerified {
+	if e.tunnelProbeOnLocked() || !e.tunnelEnabledLocked() {
 		e.mu.Unlock()
 		return
 	}
-	e.tunnelVerified = true
+	// Guard off: fixed data-plane alarm episode is over;
+	// nodes publish on registration, warning must not linger.
+	e.tunnelDataFails, e.tunnelDataAlarm = 0, false
+	if e.tunnelHost == "" || (e.tunnelUp && e.tunnelVerified) {
+		e.mu.Unlock()
+		return
+	}
+	e.tunnelUp, e.tunnelVerified = true, true
 	e.tunnelVerifyKey = ""
 	e.mu.Unlock()
 	e.publishNodes()
+}
+
+// keepPublishedLocked: guard-off round keeps published host,
+// but live-connection bookkeeping belongs to dead round.
+func (e *engine) keepPublishedLocked() {
+	e.tunnelUp, e.tunnelVerified = true, true
+	e.tunnelConnMask = nil
+	e.tunnelConnAnon = 0
+	e.tunnelVerifyKey = ""
+	e.clearTunnelLocationsLocked()
 }
 
 // tunnelSupervisor restarts the connector with backoff until Stop.
@@ -5156,12 +5619,25 @@ func (e *engine) tunnelSupervisor() {
 		}
 		e.mu.Lock()
 		wasUp := e.tunnelUp
-		e.withdrawTunnelLocked()
-		e.tunnelCfgFP = ""
+		keepPublished := !e.tunnelProbeOnLocked() && e.tunnelHost != "" && e.tunnelEnabledLocked()
+		if keepPublished {
+			e.keepPublishedLocked()
+			// Guard off: a connector round ending is
+			// registration supervision's to retry; the
+			// published hostname stays until a new
+			// registration promotes a different one, so
+			// the subscription does not flap per round.
+			// Config fingerprint is kept too, so the
+			// next round recognises the same config and
+			// preserves the host (see runTunnel).
+		} else {
+			e.withdrawTunnelLocked()
+			e.tunnelCfgFP = ""
+		}
 		e.tunnelRestarts++
 		terr := e.tunnelErr
 		e.mu.Unlock()
-		if wasUp {
+		if wasUp && !keepPublished {
 			e.publishNodes()
 		}
 		if strings.Contains(terr, "429") || strings.Contains(strings.ToLower(terr), "too many") {
@@ -5260,10 +5736,43 @@ func wrapWSInbound(tag string, inner adapter.Inbound, tr *option.V2RayTransportO
 	}, nil
 }
 
+// The pre-auth read deadline must end when authentication
+// does. NewConnection returning is not that moment for
+// multiplexed sessions, whose demux loop may run inside it
+// (XUDP over mux died at exactly 30s). The first hand-off to
+// the router is: it only happens for an authenticated peer,
+// and upstream preserves the context through mux demux.
+type handoffKey struct{}
+
+func withHandoff(ctx context.Context, conn net.Conn) context.Context {
+	var once sync.Once
+	return context.WithValue(ctx, handoffKey{}, func() {
+		once.Do(func() { _ = conn.SetReadDeadline(time.Time{}) })
+	})
+}
+
+func signalHandoff(ctx context.Context) {
+	if done, ok := ctx.Value(handoffKey{}).(func()); ok {
+		done()
+	}
+}
+
+type handoffRouter struct{ adapter.Router }
+
+func (r handoffRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	signalHandoff(ctx)
+	r.Router.RouteConnectionEx(ctx, conn, metadata, onClose)
+}
+
+func (r handoffRouter) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	signalHandoff(ctx)
+	r.Router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
+}
+
 func registerWSInbounds(reg *inbound.Registry) {
 	inbound.Register[option.VMessInboundOptions](reg, "vmess",
 		func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VMessInboundOptions) (adapter.Inbound, error) {
-			inner, err := vmess.NewInbound(ctx, router, logger, tag, options)
+			inner, err := vmess.NewInbound(ctx, handoffRouter{router}, logger, tag, options)
 			if err != nil {
 				return nil, err
 			}
@@ -5271,7 +5780,7 @@ func registerWSInbounds(reg *inbound.Registry) {
 		})
 	inbound.Register[option.VLESSInboundOptions](reg, "vless",
 		func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
-			inner, err := vless.NewInbound(ctx, router, logger, tag, options)
+			inner, err := vless.NewInbound(ctx, handoffRouter{router}, logger, tag, options)
 			if err != nil {
 				return nil, err
 			}
@@ -5279,7 +5788,7 @@ func registerWSInbounds(reg *inbound.Registry) {
 		})
 	inbound.Register[option.TrojanInboundOptions](reg, "trojan",
 		func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TrojanInboundOptions) (adapter.Inbound, error) {
-			inner, err := trojan.NewInbound(ctx, router, logger, tag, options)
+			inner, err := trojan.NewInbound(ctx, handoffRouter{router}, logger, tag, options)
 			if err != nil {
 				return nil, err
 			}
@@ -5311,13 +5820,33 @@ func (in *wsInbound) Start(stage adapter.StartStage, scope *adapter.Scope) error
 // the session ends, and on every early failure path here, so
 // the slot is neither released at handshake time nor leaked.
 func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, onClose ...func()) {
+	var finishOnce sync.Once
 	finish := func() {
-		for _, f := range onClose {
-			if f != nil {
-				f()
+		finishOnce.Do(func() {
+			for _, f := range onClose {
+				if f != nil {
+					f()
+				}
 			}
-		}
+		})
 	}
+	// Panic guard (upgrade or NewConnection): close what we
+	// hold and return the governor slot, then re-panic for
+	// the handler guard. handedOff + finishOnce keep the
+	// normal session path from double-releasing.
+	var wsConn net.Conn
+	handedOff := false
+	defer func() {
+		if rec := recover(); rec != nil {
+			if wsConn != nil {
+				_ = wsConn.Close()
+			}
+			if !handedOff {
+				finish()
+			}
+			panic(rec)
+		}
+	}()
 	var earlyData []byte
 	var err error
 	// Encoded-length cap before decoding: the design limit is
@@ -5350,19 +5879,18 @@ func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, 
 		e.notFound(w)
 		return
 	}
-	wsConn, _, _, err := ws.UpgradeHTTP(r, w)
+	var upgraded net.Conn
+	upgraded, _, _, err = ws.UpgradeHTTP(r, w)
+	wsConn = upgraded
 	if err != nil {
 		finish()
-		// The upgrader may already have answered; if the
-		// connection was hijacked there is nothing to write to.
-		if _, hijacked := w.(http.Hijacker); hijacked {
-			if hj, ok := w.(interface {
-				Hijack() (net.Conn, *bufio.ReadWriter, error)
-			}); ok {
-				if conn, _, herr := hj.Hijack(); herr == nil {
-					_ = conn.Close()
-				}
-			}
+		// The upgrader hijacks before validating and may
+		// already have answered with its own bare error;
+		// the returned conn is the only handle left (a
+		// second Hijack always fails). Close it or the fd
+		// and front slot leak until the peer goes away.
+		if wsConn != nil {
+			_ = wsConn.Close()
 		}
 		return
 	}
@@ -5381,7 +5909,15 @@ func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, 
 	// early-data connections get the same bound.
 	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	metadata := adapter.InboundContext{Source: source}
-	in.inner.NewConnection(context.WithoutCancel(r.Context()), conn, metadata,
+	handedOff = true
+	defer func() {
+		if rec := recover(); rec != nil {
+			_ = conn.Close()
+			finish()
+			panic(rec)
+		}
+	}()
+	in.inner.NewConnection(withHandoff(context.WithoutCancel(r.Context()), conn), conn, metadata,
 		func(error) {
 			_ = conn.Close()
 			finish()
@@ -5644,7 +6180,6 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 	if stale {
 		return false
 	}
-	probeOn := e.tunnelProbeOn()
 	if host := quickURLRe.FindString(line); host != "" {
 		e.mu.Lock()
 		if epoch != e.tunnelEpoch {
@@ -5660,7 +6195,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 		// up, promote the late hostname now instead of waiting
 		// for a reconnect that may never come. A new hostname
 		// is unverified until its own data plane answers.
-		promote := e.tunnelUp && e.tunnelHost != host
+		promote := e.tunnelUp && e.tunnelHost != host && e.tunnelLiveLocked() > 0
 		var vh string
 		var ve uint64
 		spawnVerify := false
@@ -5668,7 +6203,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 			e.tunnelHost = host
 			e.tunnelVerified = false
 			e.tunnelVerifyKey = ""
-			vh, ve, spawnVerify = e.maybeVerifyTunnelLocked(probeOn)
+			vh, ve, spawnVerify = e.maybeVerifyTunnelLocked()
 		}
 		e.mu.Unlock()
 		if spawnVerify {
@@ -5708,7 +6243,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 			e.tunnelHost = e.tunnelDomain
 		}
 		hostChanged := e.tunnelHost != prevHost
-		vh, ve, spawnVerify := e.maybeVerifyTunnelLocked(probeOn)
+		vh, ve, spawnVerify := e.maybeVerifyTunnelLocked()
 		e.mu.Unlock()
 		if spawnVerify {
 			spawn("remote-verify", func() { e.verifyTunnel(vh, ve) })
@@ -5752,13 +6287,27 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 		}
 		if e.tunnelLiveLocked() > 0 {
 			if strings.Contains(line, "429") {
-				e.tunnelErr = redact(line)
+				e.tunnelErr = e.redactTunnelLocked(line)
 			}
 			e.mu.Unlock()
 			return false
 		}
+		if !e.tunnelProbeOnLocked() && e.tunnelHost != "" {
+			// Guard off (hands-off default): every edge
+			// connection dropping is the official
+			// connector's to heal by reconnecting under
+			// the same hostname. Keep the published
+			// nodes instead of flapping the subscription
+			// and TG notice on each reconnect; only the
+			// error is recorded for the console.
+			e.tunnelUp, e.tunnelVerified = true, true
+			e.tunnelErr = e.redactTunnelLocked(line)
+			e.clearTunnelLocationsLocked() // console must not show stale points
+			e.mu.Unlock()
+			return false
+		}
 		e.withdrawTunnelLocked()
-		e.tunnelErr = redact(line)
+		e.tunnelErr = e.redactTunnelLocked(line)
 		e.mu.Unlock()
 		if wasUp {
 			e.publishNodes()
@@ -5775,7 +6324,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 			return false
 		}
 		if e.tunnelErr == "" || strings.Contains(line, "429") {
-			e.tunnelErr = redact(line)
+			e.tunnelErr = e.redactTunnelLocked(line)
 		}
 		e.mu.Unlock()
 	case strings.Contains(line, "429") || strings.Contains(line, "Too Many Requests") ||
@@ -5786,7 +6335,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 			return false
 		}
 		if e.tunnelErr == "" || strings.Contains(line, "429") {
-			e.tunnelErr = redact(line)
+			e.tunnelErr = e.redactTunnelLocked(line)
 		}
 		throttle := time.Since(e.lastProblemLog) < 5*time.Minute
 		if !throttle {
@@ -5830,8 +6379,12 @@ func resetTunnelMetricsRegistry() {
 // tunnelCfgFingerprint identifies one tunnel configuration
 // (credentials, domain, protocol, origin port) without
 // exposing any of it.
-func tunnelCfgFingerprint(token, domain, proto string, argoPort int) string {
-	sum := sha256.Sum256([]byte(token + "\x00" + domain + "\x00" +
+func tunnelCfgFingerprint(token, domain, proto string, argoPort int, fixed bool) string {
+	form := "quick"
+	if fixed {
+		form = "fixed"
+	}
+	sum := sha256.Sum256([]byte(token + "\x00" + domain + "\x00" + form + "\x00" +
 		proto + "\x00" + strconv.Itoa(argoPort)))
 	return fmt.Sprintf("%x", sum[:8])
 }
@@ -5842,6 +6395,46 @@ func tunnelCfgFingerprint(token, domain, proto string, argoPort int) string {
 // that registered then later died, never degrade.
 func shouldMarkFixedFailed(fixed, everRegistered, manualRestart bool) bool {
 	return fixed && !everRegistered && !manualRestart
+}
+
+// nextFixedRetry doubles the degraded fixed tunnel's retry
+// wait: 5m, 10m, 20m, 40m, then hourly. A fixed pair that
+// recovers (edge blip, credential fixed upstream) is retried
+// without a settings save; each retry interrupts the quick
+// tunnel for the attempt, so the wait backs off hard.
+func nextFixedRetry(prev time.Duration) time.Duration {
+	switch {
+	case prev < 5*time.Minute/2:
+		return 5 * time.Minute
+	case prev >= 30*time.Minute:
+		return time.Hour
+	}
+	return prev * 2
+}
+
+// markFixedFailedLocked records degrade and grows retry delay
+// for every failure shape, config-write included. Caller holds mu.
+func (e *engine) markFixedFailedLocked(fp string) {
+	e.fixedFailed, e.fixedFailedFP = true, fp
+	e.fixedRetryDelay = nextFixedRetry(e.fixedRetryDelay)
+	// Absolute deadline from the degrade moment: each quick
+	// round used to restart the full timer, so quick rounds
+	// dying faster than the delay postponed the fixed retry
+	// forever.
+	e.fixedRetryAt = time.Now().Add(e.fixedRetryDelay)
+}
+
+// fixedRetryWaitLocked is how long a degraded round still
+// waits before the fixed pair is retried; <=0 means due now.
+// Caller holds mu.
+func (e *engine) fixedRetryWaitLocked(now time.Time) time.Duration {
+	if e.fixedRetryAt.IsZero() {
+		if e.fixedRetryDelay > 0 {
+			return e.fixedRetryDelay
+		}
+		return nextFixedRetry(0)
+	}
+	return time.Until(e.fixedRetryAt)
 }
 
 func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
@@ -5857,36 +6450,59 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 	// one token/domain/protocol/port must not block a changed
 	// pair, and must keep blocking the same dead pair instead
 	// of alternating fixed/quick rounds forever.
-	fixedFP := tunnelCfgFingerprint(token, domain, protoFixed, argoPort)
+	fixedFP := tunnelCfgFingerprint(token, domain, protoFixed, argoPort, true)
 	e.mu.Lock()
 	e.tunnelEpoch++
 	epoch := e.tunnelEpoch
 	if e.fixedFailed && e.fixedFailedFP != fixedFP {
 		e.fixedFailed, e.fixedFailedFP = false, ""
+		e.fixedRetryDelay = 0
+		e.fixedRetryAt = time.Time{}
+	}
+	if e.fixedFailed && e.fixedFailedFP == fixedFP &&
+		!e.fixedRetryAt.IsZero() && !time.Now().Before(e.fixedRetryAt) {
+		// Deadline reached between quick rounds: this round
+		// is the fixed retry, not another quick round with a
+		// fresh timer.
+		e.fixedFailed = false
 	}
 	fixed := paired && !e.fixedFailed
 	e.tunnelFixed = fixed
+	e.tunnelErr = "" // a stale 429 must not stretch later backoffs
+	var retryAfter time.Duration
+	if paired && !fixed {
+		retryAfter = e.fixedRetryWaitLocked(time.Now())
+		if retryAfter <= 0 {
+			retryAfter = time.Second
+		}
+	}
 	hadLive := e.tunnelUp || e.tunnelHost != ""
-	e.withdrawTunnelLocked()
-	// Config-fingerprint adopt: same token/domain/protocol/port
-	// as last round keeps the adopted quick hostname, so a
-	// supervisor restart does not churn published nodes while
-	// the connector re-registers under the same configuration.
 	proto := protoQuick
 	if fixed {
 		proto = protoFixed
 	}
-	fp := tunnelCfgFingerprint(token, domain, proto, argoPort)
+	fp := tunnelCfgFingerprint(token, domain, proto, argoPort, fixed)
 	sameCfg := fp == e.tunnelCfgFP
-	e.tunnelCfgFP = fp
-	e.tunnelDomain = ""
-	e.tunnelHost = ""
-	if fixed {
-		e.tunnelDomain = domain // published only after registration
+	// Guard off + same config: keep the published hostname
+	// across this registration round until a new hostname
+	// is promoted, instead of withdrawing the trio while
+	// the official connector re-registers. A config change
+	// (settings save clears the host first) or strict mode
+	// keeps the old withdraw-first behaviour.
+	keepPublished := !e.tunnelProbeOnLocked() && sameCfg && e.tunnelHost != ""
+	if keepPublished {
+		e.keepPublishedLocked()
+	} else {
+		e.withdrawTunnelLocked()
+		e.tunnelDomain = ""
+		e.tunnelHost = ""
+		if fixed {
+			e.tunnelDomain = domain // published only after registration
+		}
 	}
-	_ = sameCfg // fingerprint recorded; adopt gate lives in applySettings
+	e.tunnelCfgFP = fp
 	e.mu.Unlock()
-	if hadLive {
+	if hadLive && !keepPublished {
 		// Withdraw the previous round's tunnel nodes promptly;
 		// the TG ready gate holds any notice until re-registered.
 		e.publishNodes()
@@ -5899,8 +6515,8 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 		configPath, cleanup, err = e.writeJSONTunnelConfig(token, domain)
 		if err != nil {
 			e.mu.Lock()
-			e.tunnelErr = redact(err.Error())
-			e.fixedFailed, e.fixedFailedFP = true, fixedFP
+			e.tunnelErr = e.redactTunnelLocked(err.Error())
+			e.markFixedFailedLocked(fixedFP)
 			e.mu.Unlock()
 			logf("site: remote connection unavailable, retrying")
 			return false, false
@@ -5929,9 +6545,9 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 			configPath, cleanup, err = e.writeClearingTunnelConfig(fixed)
 			if err != nil {
 				e.mu.Lock()
-				e.tunnelErr = redact(err.Error())
+				e.tunnelErr = e.redactTunnelLocked(err.Error())
 				if fixed {
-					e.fixedFailed, e.fixedFailedFP = true, fixedFP
+					e.markFixedFailedLocked(fixedFP)
 				}
 				e.mu.Unlock()
 				logf("site: remote connection unavailable, retrying")
@@ -6008,6 +6624,14 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 	// fixed->quick degradation) would never get a turn.
 	registerDeadline := time.NewTimer(120 * time.Second)
 	var errRun error
+	// While degraded to a quick tunnel, end this round after
+	// a while and try the fixed pair again. nil = never.
+	var retryFixed <-chan time.Time
+	if retryAfter > 0 {
+		t := time.NewTimer(retryAfter)
+		defer t.Stop()
+		retryFixed = t.C
+	}
 	// everRegistered is the named return.
 loop:
 	for {
@@ -6024,6 +6648,14 @@ loop:
 			if errRun == nil {
 				errRun = fmt.Errorf("uplink registration timeout")
 			}
+			break loop
+		case <-retryFixed:
+			e.mu.Lock()
+			e.fixedFailed = false // keep FP and delay for backoff
+			e.mu.Unlock()
+			manualRestart = true // restart now, no supervisor backoff
+			close(grace)
+			errRun = <-runErr
 			break loop
 		case <-e.quit:
 			close(grace)
@@ -6056,7 +6688,7 @@ loop:
 	if errRun != nil {
 		e.mu.Lock()
 		if e.tunnelErr == "" {
-			e.tunnelErr = redact(errRun.Error())
+			e.tunnelErr = e.redactTunnelLocked(errRun.Error())
 		}
 		e.mu.Unlock()
 		logf("site: remote connection unavailable, retrying")
@@ -6069,11 +6701,13 @@ loop:
 		// manual/save restart before registration is not a
 		// failure and must not degrade the next round.
 		e.mu.Lock()
-		e.fixedFailed, e.fixedFailedFP = true, fixedFP
+		e.markFixedFailedLocked(fixedFP)
 		e.mu.Unlock()
 	} else if fixed && everRegistered {
 		e.mu.Lock()
 		e.fixedFailed, e.fixedFailedFP = false, ""
+		e.fixedRetryDelay = 0
+		e.fixedRetryAt = time.Time{}
 		e.mu.Unlock()
 	}
 	return manualRestart, everRegistered
@@ -6092,6 +6726,7 @@ type publishSnapshot struct {
 	// tunnelRegistered is the raw registration claim, for the
 	// console line only; it never gates publishing.
 	tunnelRegistered bool
+	coreHealthy      bool
 	tunnelHost       string
 	publishPort      int
 	subPath          string
@@ -6147,14 +6782,14 @@ func (e *engine) snapshot() publishSnapshot {
 		port = e.port
 	}
 	return publishSnapshot{
-		nodeHost: e.nodeHost, nodeReady: publishableHost(e.nodeHost),
+		nodeHost: e.nodeHost, nodeReady: publishableHost(e.nodeHost) && e.coreHealthy,
 		// tunnelUp in a snapshot means publishable: registered
 		// AND data-plane verified (or probe disabled, which
 		// sets verified at registration). Raw registration is
 		// console-only via tunnelRegistered.
-		tunnelOn: e.tunnelEnabledLocked(), tunnelUp: e.tunnelUp && e.tunnelVerified,
-		tunnelRegistered: e.tunnelUp,
-		tunnelHost:       e.tunnelHost, publishPort: port,
+		tunnelOn: e.tunnelEnabledLocked(), tunnelUp: e.tunnelUp && e.tunnelVerified && e.coreHealthy,
+		tunnelRegistered: e.tunnelUp, coreHealthy: e.coreHealthy,
+		tunnelHost: e.tunnelHost, publishPort: port,
 		subPath: sub, prefix: prefix, country: e.country,
 		countryPending: cfgPrefix == "" && e.country == "" &&
 			!e.countrySettled && !e.countryDeadline.IsZero() &&
@@ -6397,8 +7032,18 @@ func (e *engine) clashFromParams(p nodeParams) string {
 	s := p.snap
 	st := e.st
 	var b strings.Builder
-	b.WriteString("proxies:\n")
+	// Full mihomo/Clash Meta profile, not a bare proxy-provider
+	// list: without proxy-groups+rules Clash Meta imports the
+	// nodes but has nothing selectable/routed. NekoBox's Clash
+	// parser reads only proxies: and ignores the rest.
+	b.WriteString("mode: rule\nproxies:\n")
+	var names []string
 	proxy := func(lines ...string) {
+		if len(lines) > 0 && strings.HasPrefix(lines[0], "name: ") {
+			if n, err := strconv.Unquote(strings.TrimPrefix(lines[0], "name: ")); err == nil {
+				names = append(names, n)
+			}
+		}
 		for i, ln := range lines {
 			if i == 0 {
 				b.WriteString("  - " + ln + "\n")
@@ -6447,10 +7092,10 @@ func (e *engine) clashFromParams(p nodeParams) string {
 		// the link params. A side that is off (0) is omitted,
 		// which importers read as BBR for that side.
 		if p.hy2Up > 0 {
-			hy2 = append(hy2, fmt.Sprintf("up: %d", p.hy2Up))
+			hy2 = append(hy2, fmt.Sprintf("up: %q", fmt.Sprintf("%d Mbps", p.hy2Up)))
 		}
 		if p.hy2Down > 0 {
-			hy2 = append(hy2, fmt.Sprintf("down: %d", p.hy2Down))
+			hy2 = append(hy2, fmt.Sprintf("down: %q", fmt.Sprintf("%d Mbps", p.hy2Down)))
 		}
 		if p.hy2Pin != "" {
 			hy2 = append(hy2, "fingerprint: "+yamlStr(p.hy2Pin))
@@ -6509,23 +7154,39 @@ func (e *engine) clashFromParams(p nodeParams) string {
 			proxy(append(trojan, wsOpts(e.wsPath(2), host)...)...)
 		}
 	}
+	if len(names) > 0 {
+		b.WriteString("proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n")
+		for _, n := range names {
+			b.WriteString("      - " + yamlStr(n) + "\n")
+		}
+		b.WriteString("      - DIRECT\nrules:\n  - MATCH,Proxy\n")
+	}
 	return b.String()
 }
 
-// clashSubURL is the console copy target for the Clash
-// subscription: direct (panel port) or tunnel entrance, empty
-// while that entrance is not publishable yet.
-func clashSubURL(s publishSnapshot, tunnel bool) string {
+// subURL is the console copy target for the subscription:
+// the full link (direct panel host:port or tunnel entrance),
+// never the base64 payload itself — clients import by URL and
+// refresh from it. Empty while that entrance is not publishable.
+func subURL(s publishSnapshot, tunnel bool) string {
 	if tunnel {
 		if s.tunnelHost == "" || !s.tunnelUp {
 			return ""
 		}
-		return "https://" + s.tunnelHost + s.subPath + "?format=clash"
+		return "https://" + s.tunnelHost + s.subPath
 	}
 	if !s.nodeReady {
 		return ""
 	}
-	return "http://" + hostPort(s.nodeHost, s.publishPort) + s.subPath + "?format=clash"
+	return "http://" + hostPort(s.nodeHost, s.publishPort) + s.subPath
+}
+
+// clashSubURL is subURL with the Clash format selector.
+func clashSubURL(s publishSnapshot, tunnel bool) string {
+	if u := subURL(s, tunnel); u != "" {
+		return u + "?format=clash"
+	}
+	return ""
 }
 
 // notesPath is the owner-notes file for this deployment:
@@ -6561,8 +7222,11 @@ func (e *engine) publishNodes() {
 	if s.nodeReady {
 		fmt.Fprintf(&b, "subscription (direct): http://%s%s\n", hostPort(s.nodeHost, s.publishPort), s.subPath)
 		fmt.Fprintf(&b, "console (direct): http://%s%s\n", hostPort(s.nodeHost, s.publishPort), consoleBase)
-	} else {
+	} else if !publishableHost(s.nodeHost) {
 		b.WriteString("# direct address pending (public host not confirmed yet)\n")
+	}
+	if !s.coreHealthy {
+		b.WriteString("# core unhealthy, nodes temporarily withdrawn (self-heal in progress)\n")
 	}
 	if s.tunnelUp && s.tunnelHost != "" {
 		fmt.Fprintf(&b, "subscription (tunnel): https://%s%s\n", s.tunnelHost, s.subPath)
@@ -6642,6 +7306,7 @@ func engineStop() {
 		return
 	}
 	close(g.quit)
+	shutdownBrowser()
 	g.mu.Lock()
 	frontLn, frontSrv, frontCL := g.frontLn, g.frontSrv, g.frontCL
 	httpSrv, box, tgTimer := g.httpSrv, g.box, g.tgTimer
@@ -6703,7 +7368,7 @@ func statusJSONFor(e *engine) string {
 		return string(raw)
 	}
 	e.mu.Lock()
-	hostKnown, terr, up := e.tunnelHost != "", e.tunnelErr, e.tunnelUp && e.tunnelVerified
+	hostKnown, terr, up := e.tunnelHost != "", e.tunnelErr, e.tunnelUp && e.tunnelVerified && e.coreHealthy
 	health, heals, trestarts, last := e.health, e.healCount, e.tunnelRestarts, e.lastCheck
 	e.mu.Unlock()
 	// Count what nodes() would actually publish right now, so
@@ -6718,7 +7383,7 @@ func statusJSONFor(e *engine) string {
 	raw, _ := json.Marshal(map[string]any{
 		"running": true, "port": e.port,
 		"remote_up": up, "remote_host_known": hostKnown,
-		"remote_error":    redact(terr),
+		"remote_error":    e.redactTunnel(terr),
 		"remote_restarts": trestarts, "heal_count": heals,
 		"health": health, "uptime_s": e.uptimeSec(),
 		"build_version": buildVersion,
@@ -6746,4 +7411,3 @@ func main() {
 	}
 	select {}
 }
-
