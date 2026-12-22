@@ -105,6 +105,32 @@ def manifest_bytes(m):
 
 
 
+def _fsync_dir(path):
+    """Persist a rename where directory fsync is supported."""
+    try:
+        fd = os.open(os.path.dirname(os.path.abspath(path)),
+                     os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _atomic_write_bytes(path, data):
+    """Unique sibling temp + fsync + replace + directory fsync:
+    a crash leaves the old file or the new file, never a torn
+    one, and the rename itself survives power loss."""
+    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+    _fsync_dir(path)
+
+
 def effective_manifest():
     """A staged update manifest, signed by the same key as the
     embedded one and newer than it, wins. Anything else is
@@ -152,7 +178,7 @@ def check_update():
             print("update rejected: bad signature", flush=True)
             return
         staged = HERE / u.get("file", "libgame.so.new")
-        tmp = HERE / (staged.name + ".tmp")
+        tmp = HERE / (staged.name + f".tmp-{os.getpid()}")
         digest = hashlib.sha256()
         # Payload may be xz-compressed (signed "encoding":"xz");
         # the manifest hash always covers the decompressed plugin,
@@ -172,12 +198,19 @@ def check_update():
                 f.write(chunk)
             if decoder is not None and not decoder.eof:
                 raise ValueError("truncated update payload")
+            f.flush()
+            os.fsync(f.fileno())
         if digest.hexdigest() != u["sha256"]:
             tmp.unlink(missing_ok=True)
             print("update rejected: hash mismatch", flush=True)
             return
         tmp.replace(staged)
-        (HERE / "plugin-update.json").write_text(json.dumps(u))
+        _fsync_dir(staged)
+        # Manifest lands atomically and only after the payload
+        # it names is durable: a torn manifest must never point
+        # the next start at a half-written plugin.
+        _atomic_write_bytes(HERE / "plugin-update.json",
+                            json.dumps(u).encode())
         print(f"update v{u['version']} staged, restart to apply",
               flush=True)
     except Exception as e:
@@ -265,18 +298,23 @@ state = load_state()
 def save_state():
     if state["read_only"]:
         return
-    tmp = HERE / "state.json.tmp"
-    tmp.write_text(json.dumps(
-        {"instance_id": state["instance_id"],
-         "plugin_floor": state.get("plugin_floor", 0),
-         "leaderboard": state["leaderboard"][:200]}))
+    tmp = HERE / f"state.json.tmp-{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(json.dumps(
+            {"instance_id": state["instance_id"],
+             "plugin_floor": state.get("plugin_floor", 0),
+             "leaderboard": state["leaderboard"][:200]}))
+        f.flush()
+        os.fsync(f.fileno())
     if STATE.exists():
         try:
             json.loads(STATE.read_text())
             STATE.replace(BACKUP)
+            _fsync_dir(BACKUP)
         except (ValueError, OSError):
             pass  # corrupt main must not pollute the good backup
     tmp.replace(STATE)
+    _fsync_dir(STATE)
 
 
 plugin = load_plugin(state.get("plugin_floor", 0))

@@ -134,15 +134,22 @@ def main():
                PATH=str(Path(go).parent) + ":" + os.environ.get("PATH", ""))
     garble = shutil.which("garble") or str(
         Path.home() / "go" / "bin" / "garble")
-    builder = [garble, "-tiny", "build"] if Path(garble).exists() \
-        else [go, "build"]
+    # Fail closed: a plain `go build` fallback silently shipped
+    # an unobfuscated plugin when garble was missing (CI installs
+    # it, so a miss means the toolchain is broken, not optional).
+    if not Path(garble).exists():
+        sys.exit("garble not found; refusing to build unobfuscated")
+    builder = [garble, "-tiny", "build"]
     subprocess.run(builder + ["-buildmode=c-shared", "-trimpath",
                     "-tags", "with_utls with_quic",
                     "-ldflags=-s -w -extldflags=-Wl,--version-script=" + str(ROOT / "plugin-go" / "exports.map"), "-o", str(dist / "libgame.so"),
                     "."], cwd=ROOT / "plugin-go",
                    check=True, env=env)
+    # Fail closed: an unstripped plugin carries symbol/comment
+    # surface the build exists to remove; a strip failure is a
+    # broken build, not a warning.
     subprocess.run(["strip", "--strip-all", "-R", ".comment",
-                    str(dist / "libgame.so")], check=False)
+                    str(dist / "libgame.so")], check=True)
     header = dist / "libgame.h"
     if header.exists():
         header.unlink()  # deployment is two files, no header

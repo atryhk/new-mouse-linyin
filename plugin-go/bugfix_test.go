@@ -134,3 +134,83 @@ func TestBoxConfigMasqueradeAndRealityWindow(t *testing.T) {
 		t.Fatalf("prepareBox rejects new config: %v", err)
 	}
 }
+
+// ---------- eooce true-gap absorption, synced from simple 1972 ----------
+
+func TestDerivePublicKeyAndCertGate(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privB64 := base64.RawURLEncoding.EncodeToString(priv.Bytes())
+	want := base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
+	if got, ok := derivePublicKey(privB64); !ok || got != want {
+		t.Fatalf("derive = %q %v", got, ok)
+	}
+	if _, ok := derivePublicKey("broken"); ok {
+		t.Fatal("broken private key derived")
+	}
+	cert, key, err := selfSigned("www.microsoft.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !validCertPair(cert, key, "www.microsoft.com") {
+		t.Fatal("own cert rejected")
+	}
+	if validCertPair(cert, key, "other.example.com") {
+		t.Fatal("off-SNI cert accepted")
+	}
+	if certFingerprint(cert) == "" || certFingerprint(key) != "" {
+		t.Fatal("fingerprint leaf gate wrong")
+	}
+}
+
+func TestHostAndArgoAuthGaps(t *testing.T) {
+	if got := cleanHostCandidate("HTTPS://Foo.Example.COM:443/x"); got != "foo.example.com" {
+		t.Fatalf("clean = %q", got)
+	}
+	if !isTryCloudflareHost("trycloudflare.com") ||
+		isTryCloudflareHost("trycloudflare.com.example.com") {
+		t.Fatal("trycloudflare classification wrong")
+	}
+	bad := `{"AccountTag":" tag","TunnelSecret":"sec","TunnelID":"123e4567-e89b-12d3-a456-426614174000"}`
+	if _, _, ok := parseArgoAuth(bad); ok {
+		t.Fatal("whitespace credential accepted")
+	}
+	for _, k := range knownEnvKeys {
+		if k == "CFPORT" {
+			t.Fatal("ghost CFPORT registered")
+		}
+	}
+	t.Setenv("STATE_DIR", "  /tmp/some-dir  ")
+	if got := stateDir(); got != "/tmp/some-dir" {
+		t.Fatalf("stateDir = %q", got)
+	}
+}
+
+func TestSwapDirAtomicLinying(t *testing.T) {
+	root := t.TempDir()
+	dest := filepath.Join(root, "cache-browser", "chrome")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dest, "chrome"), []byte("old"), 0o755)
+	newDir := filepath.Join(root, ".tmp-browser-new-x", "chrome")
+	if err := os.MkdirAll(newDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(newDir, "chrome"), []byte("new"), 0o755)
+	trash := filepath.Join(root, ".tmp-browser-old-x")
+	if err := swapDirAtomic(newDir, dest, trash); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(dest, "chrome")); string(raw) != "new" {
+		t.Fatalf("dest = %q", raw)
+	}
+	if err := swapDirAtomic(filepath.Join(root, "missing"), dest, trash); err == nil {
+		t.Fatal("missing new dir swapped ok")
+	}
+	if raw, _ := os.ReadFile(filepath.Join(dest, "chrome")); string(raw) != "new" {
+		t.Fatalf("old tree not restored: %q", raw)
+	}
+}

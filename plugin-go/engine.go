@@ -104,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121971"
+var buildVersion = "2026121972"
 
 // ---------- state ----------
 
@@ -324,6 +324,23 @@ func validKeyPair(privB64, pubB64 string) bool {
 	return subtle.ConstantTimeCompare(priv.PublicKey().Bytes(), pubRaw) == 1
 }
 
+// derivePublicKey recomputes the REALITY public key from a
+// surviving private key. A damaged/lost public half must not
+// force a whole-pair regeneration: the private key is the
+// identity clients already trust via the published pbk, and
+// re-deriving restores exactly that pbk.
+func derivePublicKey(privB64 string) (string, bool) {
+	privRaw, err := base64.RawURLEncoding.DecodeString(privB64)
+	if err != nil || len(privRaw) != 32 {
+		return "", false
+	}
+	priv, err := ecdh.X25519().NewPrivateKey(privRaw)
+	if err != nil {
+		return "", false
+	}
+	return base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()), true
+}
+
 func validShortID(v string) bool {
 	if len(v) < 2 || len(v) > 16 || len(v)%2 != 0 {
 		return false
@@ -336,7 +353,16 @@ func validShortID(v string) bool {
 	return true
 }
 
-func validCertPair(certPEM, keyPEM string) bool {
+// validCertPair is the HY2 identity-certificate gate: the pair
+// must parse and match, the leaf key must be ECDSA P-256 (the
+// shape selfSigned mints; anything else is foreign material
+// that landed in the state file), the SAN must cover the SNI
+// clients will present (when an SNI is known), and the validity
+// window must be sane: not starting more than 5 minutes in the
+// future (clock-skew allowance, not the old full hour), and
+// not expiring within 30 days, so renewal happens on a planned
+// restart instead of as a mid-flight pin change at expiry.
+func validCertPair(certPEM, keyPEM, sni string) bool {
 	pair, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
 	if err != nil || len(pair.Certificate) == 0 {
 		return false
@@ -345,8 +371,25 @@ func validCertPair(certPEM, keyPEM string) bool {
 	if err != nil {
 		return false
 	}
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || pub.Curve != elliptic.P256() {
+		return false
+	}
+	if want := cleanHostCandidate(sni); want != "" {
+		covered := false
+		for _, name := range cert.DNSNames {
+			if strings.EqualFold(name, want) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
 	now := time.Now()
-	return now.After(cert.NotBefore.Add(-time.Hour)) && now.Before(cert.NotAfter)
+	return !cert.NotBefore.After(now.Add(5*time.Minute)) &&
+		cert.NotAfter.After(now.Add(30*24*time.Hour))
 }
 
 func reservedWSPath(p string) bool {
@@ -367,9 +410,9 @@ func reservedWSPath(p string) bool {
 // missing or invalid (not merely empty): an invalid-but-present
 // value otherwise fails every start, or publishes a public key
 // that does not match the private one.
-func stateNeedsRepair(st *state) bool {
+func stateNeedsRepair(st *state, sni string) bool {
 	if !validUUID(st.UUID) || !validKeyPair(st.PrivateKey, st.PublicKey) ||
-		!validShortID(st.ShortID) || !validCertPair(st.CertPEM, st.KeyPEM) ||
+		!validShortID(st.ShortID) || !validCertPair(st.CertPEM, st.KeyPEM, sni) ||
 		!validSubToken(st.SubToken) || len(st.VariantSalt) < 16 {
 		return true
 	}
@@ -1155,7 +1198,10 @@ func plausibleBlobPlain(p []byte) bool {
 }
 
 func stateDir() string {
-	if dir := envGet("STATE_DIR"); dir != "" {
+	// A panel value pasted with surrounding whitespace used to
+	// create a literal " /path " directory tree; trim like
+	// every other configured path/host value.
+	if dir := strings.TrimSpace(envGet("STATE_DIR")); dir != "" {
 		return dir
 	}
 	return "."
@@ -1284,7 +1330,7 @@ func (e *engine) persistState() {
 	e.st.Gen++
 	raw, _ := json.Marshal(e.st)
 	path := e.st.stateFilePath()
-	rotateKnownGood(path)
+	rotateKnownGood(path, e.effective().SNI)
 	_ = writeFileAtomic(path, e.encodeBlobVariantFor("cache", raw))
 }
 
@@ -1295,7 +1341,7 @@ func (e *engine) persistState() {
 // could actually restore, never the damaged bytes we are about
 // to replace. Best effort; a failed rotation never blocks the
 // write that follows.
-func rotateKnownGood(path string) {
+func rotateKnownGood(path, sni string) {
 	raw, err := readFileCapped(path, stateFileCap)
 	if err != nil {
 		return
@@ -1305,7 +1351,7 @@ func rotateKnownGood(path string) {
 		return
 	}
 	var st state
-	if json.Unmarshal(plain, &st) != nil || st.UUID == "" || stateNeedsRepair(&st) {
+	if json.Unmarshal(plain, &st) != nil || st.UUID == "" || stateNeedsRepair(&st, sni) {
 		return
 	}
 	if ok, legacy := stateMACOK(&st); !ok && !legacy {
@@ -1378,7 +1424,7 @@ func loadState(sni string) (*state, error) {
 			// verified envelope; still usable alone.
 			score = 0
 		}
-		if !stateNeedsRepair(candSt) {
+		if !stateNeedsRepair(candSt, sni) {
 			score++
 		}
 		if score > bestScore {
@@ -1428,10 +1474,29 @@ func loadState(sni string) (*state, error) {
 	_, legacyEnvelope := stateMACOK(st)
 	changed := migrated || stateUnreadable || (st.UUID != "" && legacyEnvelope) ||
 		strings.HasSuffix(srcPath, ".prev")
+	// Identity-repair notes for the authenticated console diag:
+	// field names and actions only, never values. A fresh
+	// install mints everything and stays silent; only repairs
+	// to an existing identity are named, so a node/pin change
+	// after a restart is explainable from the console alone.
+	hadIdentity := st.UUID != ""
+	var repairNotes []string
+	noteRepair := func(msg string) {
+		if hadIdentity {
+			repairNotes = append(repairNotes, msg)
+		}
+	}
+	if strings.HasSuffix(srcPath, ".prev") {
+		noteRepair("identity recovered from the known-good backup copy")
+	}
+	if stateUnreadable {
+		noteRepair("unreadable saved data preserved as a .bad-* backup")
+	}
 	if u := strings.TrimSpace(envGet("UUID")); u != "" && u != st.UUID {
 		if validUUID(u) {
 			st.UUID = u
 			changed = true
+			noteRepair("identity value overridden by the UUID environment setting")
 		} else {
 			logf("site: configured identity value ignored (invalid format)")
 		}
@@ -1440,35 +1505,51 @@ func loadState(sni string) (*state, error) {
 	// invalid): keep a backup copy and say so before
 	// regenerating the broken pieces, so a node change is never
 	// silent either. The backup is named after the source file.
-	if st.UUID != "" && stateNeedsRepair(st) && !migrated && srcPath != "" {
+	if st.UUID != "" && stateNeedsRepair(st, sni) && !migrated && srcPath != "" {
 		if raw, err := readFileCapped(srcPath, stateFileCap); err == nil {
 			bad := fmt.Sprintf("%s.bad-%d-%s", srcPath, time.Now().Unix(), randomHex(3))
-			if os.WriteFile(bad, raw, 0o600) == nil {
+			// Atomic like every other state write: a crash
+			// mid-backup must not leave a truncated evidence
+			// file that looks like the original damage.
+			if writeFileAtomic(bad, raw) == nil {
 				logf("site: saved data incomplete, kept a backup copy")
+				noteRepair("partially damaged identity preserved as a .bad-* backup before repair")
 			}
 		}
 	}
 	if !validUUID(st.UUID) {
 		st.UUID = newUUID()
 		changed = true
+		noteRepair("identity UUID was missing/invalid and has been regenerated (nodes change)")
 	}
 	if !validKeyPair(st.PrivateKey, st.PublicKey) {
-		priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-		if err != nil {
-			return nil, err
+		if pub, ok := derivePublicKey(st.PrivateKey); ok {
+			// Private half survived: restore the exact public
+			// half clients already have instead of rotating
+			// the whole REALITY pair over a damaged pbk field.
+			st.PublicKey = pub
+			changed = true
+			noteRepair("REALITY public key was missing/invalid and has been re-derived from the private key (published pbk unchanged)")
+		} else {
+			priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+			if err != nil {
+				return nil, err
+			}
+			st.PrivateKey = base64.RawURLEncoding.EncodeToString(priv.Bytes())
+			st.PublicKey = base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
+			changed = true
+			noteRepair("REALITY key pair was unusable and has been regenerated (nodes change)")
 		}
-		st.PrivateKey = base64.RawURLEncoding.EncodeToString(priv.Bytes())
-		st.PublicKey = base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
-		changed = true
 	}
 	if !validShortID(st.ShortID) {
 		st.ShortID = randomHex(4)
 		changed = true
+		noteRepair("REALITY short id was missing/invalid and has been regenerated (nodes change)")
 	} else if lower := strings.ToLower(st.ShortID); lower != st.ShortID {
 		st.ShortID = lower
 		changed = true
 	}
-	if !validCertPair(st.CertPEM, st.KeyPEM) {
+	if !validCertPair(st.CertPEM, st.KeyPEM, sni) {
 		certSNI := cleanHostCandidate(sni)
 		if certSNI == "" {
 			certSNI = "www.iij.ad.jp"
@@ -1479,13 +1560,16 @@ func loadState(sni string) (*state, error) {
 		}
 		st.CertPEM, st.KeyPEM = cert, key
 		changed = true
+		noteRepair("HY2 certificate was missing/invalid, off-SNI, non-P256 or near expiry and has been regenerated (pinSHA256 changes)")
 	}
 	if !validSubToken(st.SubToken) {
 		// Fresh installs and upgrades from the old /sub?k=<uuid-derived>
 		// scheme both land here: mint a fresh 128-bit random token.
 		st.SubToken = randomHex(16)
 		changed = true
+		noteRepair("subscription token was missing/invalid and has been regenerated (subscription URL changes)")
 	}
+	wsRepaired := false
 	seenWS := map[string]bool{}
 	for i := range st.WSPaths {
 		if !validWSPath(st.WSPaths[i]) || reservedWSPath(st.WSPaths[i]) || seenWS[st.WSPaths[i]] {
@@ -1497,16 +1581,25 @@ func loadState(sni string) (*state, error) {
 				}
 			}
 			changed = true
+			wsRepaired = true
 		}
 		seenWS[st.WSPaths[i]] = true
+	}
+	if wsRepaired {
+		noteRepair("a tunnel WS path was missing/invalid/reserved and has been regenerated (tunnel nodes change)")
 	}
 	if len(st.VariantSalt) < 16 {
 		st.VariantSalt = randomHex(16)
 		changed = true
+		noteRepair("variant salt was missing/short and has been regenerated (data file names change)")
 	}
 	if st.EgressCache != "" && !publishableHost(st.EgressCache) {
 		st.EgressCache, st.EgressAt = "", 0
 		changed = true
+		noteRepair("cached egress host was unpublishable and has been cleared")
+	}
+	for _, msg := range repairNotes {
+		recordConsoleDiag("identity: " + msg)
 	}
 	setLogVariant(st.VariantSalt)
 	// ConsolePath/ConsolePass are legacy state fields: parsed and
@@ -1524,7 +1617,7 @@ func loadState(sni string) (*state, error) {
 		raw, _ := json.Marshal(st)
 		enc := (&engine{st: st}).encodeBlobVariantFor("cache", raw)
 		if srcPath == finalPath {
-			rotateKnownGood(finalPath)
+			rotateKnownGood(finalPath, sni)
 		}
 		if err := writeFileAtomic(finalPath, enc); err != nil {
 			logf("site: saved data write failed")
@@ -2249,6 +2342,12 @@ func cleanHostCandidate(raw string) string {
 		v = strings.SplitN(v, ":", 2)[0]
 	}
 	v = strings.TrimSuffix(strings.TrimSpace(v), ".")
+	// Hostnames are case-insensitive; normalize once here so
+	// every comparison downstream (trycloudflare suffix, SAN
+	// cover, publishable suffixes, fingerprint inputs) sees
+	// one spelling instead of each site folding case itself.
+	// IP literals are unaffected in meaning (IPv6 hex folds).
+	v = strings.ToLower(v)
 	if v == "" || len(v) > 253 || v == "0.0.0.0" || v == "::" ||
 		strings.EqualFold(v, "localhost") ||
 		strings.ContainsAny(v, " \t\r\n\\@,;#?[]") {
@@ -2277,6 +2376,15 @@ func cleanHostCandidate(raw string) string {
 		}
 	}
 	return v
+}
+
+// isTryCloudflareHost reports whether a cleaned domain is a
+// temporary-tunnel hostname (or the bare trycloudflare.com,
+// which is nobody's fixed domain): neither can pair with a
+// fixed credential, both degrade to a quick tunnel loudly.
+func isTryCloudflareHost(domain string) bool {
+	return domain == "trycloudflare.com" ||
+		strings.HasSuffix(domain, ".trycloudflare.com")
 }
 
 // numericDottedHost reports whether every label is all
@@ -6183,7 +6291,16 @@ func (e *engine) writeJSONTunnelConfig(credJSON, domain string) (configPath stri
 	}
 	cleanup = func() { _ = os.RemoveAll(dir) }
 	credPath := filepath.Join(dir, "credentials.json")
-	if err := os.WriteFile(credPath, []byte(credJSON), 0o600); err != nil {
+	// Canonical re-marshal of the parsed credential, never the
+	// raw pasted text: unknown fields, duplicate keys and
+	// formatting quirks from the paste do not reach disk, and
+	// what the connector reads is exactly what was validated.
+	canonical, merr := json.Marshal(cred)
+	if merr != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("uplink credentials incomplete")
+	}
+	if err := os.WriteFile(credPath, canonical, 0o600); err != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("uplink configuration unavailable")
 	}
@@ -6543,7 +6660,7 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 	e.mu.Unlock()
 	token := e.cfg("argo_auth")
 	domain := cleanHostCandidate(e.cfg("argo_domain"))
-	paired := token != "" && domain != "" && !strings.HasSuffix(domain, ".trycloudflare.com")
+	paired := token != "" && domain != "" && !isTryCloudflareHost(domain)
 	protoQuick, protoFixed := e.tunnelProtocolFor(false), e.tunnelProtocolFor(true)
 	argoPort := e.currentArgoPort()
 	// The fixed pair's fingerprint: a degrade recorded against
@@ -6835,6 +6952,15 @@ type publishSnapshot struct {
 	// countryPending: no hand prefix, country not settled yet and
 	// the bounded wait has not expired; TG/subscription hold for it.
 	countryPending bool
+	// eff/earlyData are resolved from the same captured
+	// settings pair under the same lock hold as every field
+	// above, so nodeParams never re-reads a newer config than
+	// the snapshot it renders. effSet distinguishes a real
+	// snapshot from a hand-built one (tests), which resolves
+	// effective config on demand as before.
+	eff       effectiveConfig
+	effSet    bool
+	earlyData bool
 }
 
 // hostPort formats host:port with IPv6 brackets where needed,
@@ -6868,11 +6994,18 @@ func cleanPrefix(v string) string {
 	return string(b)
 }
 
+// snapshot reads every publish input under ONE e.mu hold:
+// settings pair, host/tunnel/core state, country and the
+// derived effective config/sub-path/prefix all describe the
+// same moment. (It used to resolve sub-path and prefix under
+// separate lock holds before the main read, so a console save
+// landing between them published a half-old/half-new mix.)
 func (e *engine) snapshot() publishSnapshot {
-	sub := e.subPrefixCfg()
-	cfgPrefix := cleanPrefix(e.cfg("prefix"))
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	saved, launcher := e.saved, e.launcher
+	sub := e.subPrefixFrom(saved, launcher)
+	cfgPrefix := cleanPrefix(cfgFrom(saved, launcher, "prefix"))
 	prefix := cfgPrefix
 	if prefix == "" {
 		prefix = e.country
@@ -6894,6 +7027,8 @@ func (e *engine) snapshot() publishSnapshot {
 		countryPending: cfgPrefix == "" && e.country == "" &&
 			!e.countrySettled && !e.countryDeadline.IsZero() &&
 			time.Now().Before(e.countryDeadline),
+		eff: effectiveFrom(saved, launcher), effSet: true,
+		earlyData: e.earlyData,
 	}
 }
 
@@ -6935,6 +7070,34 @@ func (e *engine) bundle() publishBundle {
 
 func (e *engine) clashOf(b publishBundle) string { return e.clashFromParams(b.params) }
 
+// fingerprint identifies everything a publish moment ships:
+// snapshot gates/hosts, the effective parameters the links
+// were rendered from, and the links themselves. publishNodes
+// re-checks it immediately before writing/announcing; a
+// mismatch means state moved during rendering and the bundle
+// is recomputed instead of shipping a stale mix.
+func (b publishBundle) fingerprint() [32]byte {
+	h := sha256.New()
+	s := b.snap
+	fmt.Fprintf(h, "%s|%v|%v|%v|%v|%s|%d|%s|%s|%s|%v|%v\n",
+		s.nodeHost, s.nodeReady, s.tunnelOn, s.tunnelUp,
+		s.coreHealthy, s.tunnelHost, s.publishPort, s.subPath,
+		s.prefix, s.country, s.countryPending, s.earlyData)
+	fmt.Fprintf(h, "%s|%s|%d|%d|%s|%s|%s\n", b.params.sni,
+		b.params.fp, b.params.hy2Up, b.params.hy2Down,
+		b.params.ed, b.params.hy2Pin, b.params.hy2Obfs)
+	for _, f := range b.params.fronts {
+		fmt.Fprintf(h, "%s:%d\n", f.host, f.port)
+	}
+	for _, l := range b.links {
+		h.Write([]byte(l))
+		h.Write([]byte{0})
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
 // nodesFrom applies the per-node publish gate: direct nodes only
 // with a confirmed public host, tunnel nodes only while the
 // connector is registered. Nothing placeholder-shaped ever ships.
@@ -6964,7 +7127,14 @@ type nodeParams struct {
 // rather than a wrong pin.
 func certFingerprint(certPEM string) string {
 	block, _ := pem.Decode([]byte(certPEM))
-	if block == nil || len(block.Bytes) == 0 {
+	if block == nil || block.Type != "CERTIFICATE" || len(block.Bytes) == 0 {
+		return ""
+	}
+	// The pin must name a real leaf certificate, not any PEM
+	// blob that happens to sit in the field (a key block or
+	// truncated DER would otherwise pin garbage clients can
+	// never match).
+	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
 		return ""
 	}
 	sum := sha256.Sum256(block.Bytes)
@@ -6992,15 +7162,21 @@ func (p nodeParams) linkName(n string) string {
 }
 
 func (e *engine) nodeParams(s publishSnapshot) nodeParams {
-	eff := e.effective()
+	// Same effective config the snapshot captured; only a
+	// hand-built snapshot (no eff) resolves fresh.
+	eff := s.eff
+	earlyData := s.earlyData
+	if !s.effSet {
+		eff = e.effective()
+		e.mu.Lock()
+		earlyData = e.earlyData
+		e.mu.Unlock()
+	}
 	sni := eff.SNI
 	up, down := eff.HY2ClientUp, eff.HY2ClientDown
 	fronts := eff.Fronts
 	front, frontPort := fronts[0].host, fronts[0].port
 	ed := ""
-	e.mu.Lock()
-	earlyData := e.earlyData
-	e.mu.Unlock()
 	if earlyData {
 		ed = fmt.Sprintf("?ed=%d", earlyDataMax)
 	}
@@ -7310,70 +7486,95 @@ func (e *engine) publishNodes() {
 	}
 	e.publishMu.Lock()
 	defer e.publishMu.Unlock()
+	// Fingerprint re-check: rendering, the notes write (fsync)
+	// and the TG hand-off are not instantaneous, and state can
+	// move underneath (registration, console save, country
+	// settle). Before shipping, recompute the bundle; on a
+	// mismatch discard the stale render and redo, bounded so
+	// a flapping state cannot spin here forever -- after the
+	// bound the latest bundle ships and the next publish (every
+	// state change triggers one) converges.
 	bundle := e.bundle()
-	s := bundle.snap
-	links := bundle.links
-	debugf("publish count=%d ready=%v up=%v", len(links), s.nodeReady, s.tunnelUp)
-	var b strings.Builder
-	b.WriteString("# owner only, do not share\n")
-	for _, n := range links {
-		b.WriteString(n + "\n")
-	}
-	if s.nodeReady {
-		fmt.Fprintf(&b, "subscription (direct): http://%s%s\n", hostPort(s.nodeHost, s.publishPort), s.subPath)
-		fmt.Fprintf(&b, "console (direct): http://%s%s\n", hostPort(s.nodeHost, s.publishPort), consoleBase)
-	} else if !publishableHost(s.nodeHost) {
-		b.WriteString("# direct address pending (public host not confirmed yet)\n")
-	}
-	if !s.coreHealthy {
-		b.WriteString("# core unhealthy, nodes temporarily withdrawn (self-heal in progress)\n")
-	}
-	if s.tunnelUp && s.tunnelHost != "" {
-		fmt.Fprintf(&b, "subscription (tunnel): https://%s%s\n", s.tunnelHost, s.subPath)
-		fmt.Fprintf(&b, "console (tunnel): https://%s%s\n", s.tunnelHost, consoleBase)
-	}
-	path := e.notesPath()
-	contentHash := sha256.Sum256([]byte(b.String()))
-	if e.lastPublishOK && contentHash == e.lastPublishHash {
-		if _, err := os.Stat(path); err == nil {
-			// Identical content already on disk: skip the
-			// fsync pair and directory sweep. Ready/TG below
-			// still evaluate from this bundle.
-			goto published
+	for attempt := 0; ; attempt++ {
+		s := bundle.snap
+		links := bundle.links
+		debugf("publish count=%d ready=%v up=%v", len(links), s.nodeReady, s.tunnelUp)
+		var b strings.Builder
+		b.WriteString("# owner only, do not share\n")
+		for _, n := range links {
+			b.WriteString(n + "\n")
 		}
-	}
-	if err := writeFileAtomic(path, e.encodeBlobVariantFor("notes", []byte(b.String()))); err != nil {
-		// Say so, but still announce readiness / notify below:
-		// a notes-file failure must not swallow the notice.
-		logf("site: owner notes write failed")
-		e.lastPublishOK = false
-	} else {
-		e.lastPublishHash, e.lastPublishOK = contentHash, true
-		// Previous generations and stale suffixed copies never
-		// linger once the current notes file is in place.
-		_ = os.Remove(filepath.Join(stateDir(), nodesFileName))
-		_ = os.Remove(filepath.Join(stateDir(), legacyNodesName))
-		_ = os.Remove(filepath.Join(stateDir(), legacyNodesFileName))
-		_ = os.Remove(filepath.Join(stateDir(), prevNodesFileName))
-		for _, p := range listVariantFiles("notes", "dat") {
-			if p != path {
-				_ = os.Remove(p)
+		if s.nodeReady {
+			fmt.Fprintf(&b, "subscription (direct): http://%s%s\n", hostPort(s.nodeHost, s.publishPort), s.subPath)
+			fmt.Fprintf(&b, "console (direct): http://%s%s\n", hostPort(s.nodeHost, s.publishPort), consoleBase)
+		} else if !publishableHost(s.nodeHost) {
+			b.WriteString("# direct address pending (public host not confirmed yet)\n")
+		}
+		if !s.coreHealthy {
+			b.WriteString("# core unhealthy, nodes temporarily withdrawn (self-heal in progress)\n")
+		}
+		if s.tunnelUp && s.tunnelHost != "" {
+			fmt.Fprintf(&b, "subscription (tunnel): https://%s%s\n", s.tunnelHost, s.subPath)
+			fmt.Fprintf(&b, "console (tunnel): https://%s%s\n", s.tunnelHost, consoleBase)
+		}
+		if attempt < 3 {
+			if fresh := e.bundle(); fresh.fingerprint() != bundle.fingerprint() {
+				bundle = fresh
+				continue
 			}
 		}
+		path := e.notesPath()
+		contentHash := sha256.Sum256([]byte(b.String()))
+		identical := e.lastPublishOK && contentHash == e.lastPublishHash
+		if identical {
+			if _, err := os.Stat(path); err != nil {
+				identical = false
+			}
+		}
+		if !identical {
+			if err := writeFileAtomic(path, e.encodeBlobVariantFor("notes", []byte(b.String()))); err != nil {
+				// Say so, but still announce readiness / notify below:
+				// a notes-file failure must not swallow the notice.
+				logf("site: owner notes write failed")
+				e.lastPublishOK = false
+			} else {
+				e.lastPublishHash, e.lastPublishOK = contentHash, true
+				// Previous generations and stale suffixed copies never
+				// linger once the current notes file is in place.
+				_ = os.Remove(filepath.Join(stateDir(), nodesFileName))
+				_ = os.Remove(filepath.Join(stateDir(), legacyNodesName))
+				_ = os.Remove(filepath.Join(stateDir(), legacyNodesFileName))
+				_ = os.Remove(filepath.Join(stateDir(), prevNodesFileName))
+				for _, p := range listVariantFiles("notes", "dat") {
+					if p != path {
+						_ = os.Remove(p)
+					}
+				}
+			}
+		}
+		// The write above can take an fsync; re-check once more
+		// before the ready line / TG notice announce this
+		// bundle as current.
+		if attempt < 3 {
+			if fresh := e.bundle(); fresh.fingerprint() != bundle.fingerprint() {
+				bundle = fresh
+				continue
+			}
+		}
+		// One ready line, only when everything enabled is actually
+		// up: direct host confirmed and, when the remote connection
+		// is on, registered. Partial states stay silent instead of
+		// announcing ready early, and repeats never re-announce.
+		ready := s.nodeReady && (!s.tunnelOn || (s.tunnelUp && s.tunnelHost != ""))
+		if ready && !e.readyLogged {
+			e.readyLogged = true
+			logf("site: ready")
+		} else if !ready {
+			e.readyLogged = false
+		}
+		e.tgNotifyBundle(false, bundle)
+		return
 	}
-published:
-	// One ready line, only when everything enabled is actually
-	// up: direct host confirmed and, when the remote connection
-	// is on, registered. Partial states stay silent instead of
-	// announcing ready early, and repeats never re-announce.
-	ready := s.nodeReady && (!s.tunnelOn || (s.tunnelUp && s.tunnelHost != ""))
-	if ready && !e.readyLogged {
-		e.readyLogged = true
-		logf("site: ready")
-	} else if !ready {
-		e.readyLogged = false
-	}
-	e.tgNotifyBundle(false, bundle)
 }
 
 // ---------- exports ----------
@@ -7406,6 +7607,15 @@ func engineStop() {
 		return
 	}
 	close(g.quit)
+	// Serialize with save/apply/heal: an in-flight apply or
+	// heal rebuild must finish (or observe quit and bail)
+	// before stop captures and closes the box/listeners, or
+	// the rebuild resurrects them after stop returns and a
+	// Stop->Start runs two cores. Quit is closed first so
+	// queued applies bail at their post-lock re-check instead
+	// of starting new work behind this wait.
+	g.lifecycleMu.Lock()
+	g.lifecycleMu.Unlock()
 	shutdownBrowser()
 	g.mu.Lock()
 	frontLn, frontSrv, frontCL := g.frontLn, g.frontSrv, g.frontCL

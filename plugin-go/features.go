@@ -707,6 +707,16 @@ func parseArgoAuth(v string) (argoCred, bool, bool) {
 		!validUUID(cred.TunnelID) {
 		return argoCred{}, true, false
 	}
+	// Whitespace inside a credential field is a paste artifact,
+	// never part of a real tag/secret/id: reject loudly through
+	// the normal invalid-value fallthrough instead of writing
+	// a credentials file the connector rejects opaquely (or
+	// silently trimming into a different secret than pasted).
+	if cred.AccountTag != strings.TrimSpace(cred.AccountTag) ||
+		cred.TunnelSecret != strings.TrimSpace(cred.TunnelSecret) ||
+		cred.TunnelID != strings.TrimSpace(cred.TunnelID) {
+		return argoCred{}, true, false
+	}
 	return cred, true, true
 }
 
@@ -848,6 +858,14 @@ func (e *engine) effective() effectiveConfig {
 	e.mu.Lock()
 	saved, launcher := e.saved, e.launcher
 	e.mu.Unlock()
+	return effectiveFrom(saved, launcher)
+}
+
+// effectiveFrom resolves the typed view from one captured
+// saved/launcher pair, so a caller that already holds e.mu (the
+// publish snapshot) derives every field from the same moment
+// instead of re-locking per key.
+func effectiveFrom(saved, launcher settings) effectiveConfig {
 	get := func(key string) string { return cfgFrom(saved, launcher, key) }
 	sni := cleanHostCandidate(get("sni"))
 	if sni == "" {
@@ -890,6 +908,25 @@ func parseEnvBool(v string) (bool, bool) {
 	return false, false
 }
 
+// envBoolDiag is parseEnvBool over one env name plus the
+// garbage-boolean diagnostic: a non-empty unparseable value
+// used to fall through silently to the default at several
+// call sites that read env directly instead of via cfgBool.
+// Name it once in the console diag, never the panel log, and
+// never echo the value.
+func envBoolDiag(name string) (bool, bool) {
+	raw := envGet(name)
+	if v, ok := parseEnvBool(raw); ok {
+		return v, true
+	}
+	if strings.TrimSpace(raw) != "" {
+		if _, seen := envDiagSeen.LoadOrStore("bool:"+name, true); !seen {
+			recordConsoleDiag("config: " + name + " is not a boolean (1/0/true/false/yes/no/on/off), ignored")
+		}
+	}
+	return false, false
+}
+
 func (e *engine) cfgBool(savedV, launcherV *bool, envNames []string, def bool) bool {
 	if savedV != nil {
 		return *savedV
@@ -898,17 +935,8 @@ func (e *engine) cfgBool(savedV, launcherV *bool, envNames []string, def bool) b
 		return *launcherV
 	}
 	for _, n := range envNames {
-		raw := envGet(n)
-		if v, ok := parseEnvBool(raw); ok {
+		if v, ok := envBoolDiag(n); ok {
 			return v
-		}
-		if strings.TrimSpace(raw) != "" {
-			// A garbage boolean used to fall through silently
-			// to the default (eooce config-diagnostic layer):
-			// name it once in the console diag, never panel log.
-			if _, seen := envDiagSeen.LoadOrStore("bool:"+n, true); !seen {
-				recordConsoleDiag("config: " + n + " is not a boolean (1/0/true/false/yes/no/on/off), ignored")
-			}
 		}
 	}
 	return def
@@ -919,15 +947,41 @@ var envDiagSeen sync.Map
 // knownEnvKeys is the registry the near-miss scan checks
 // against: a typo'd family key (ARGO_PROT0COL) used to be
 // silently ignored while the owner believed it was set.
+// The registry is every name actually read (engine env layer,
+// alias table, allocation/port detection, launcher SITE_*
+// names the panel may set), so a correctly-spelled key is
+// never flagged and a typo is measured against the real set.
+// CFPORT used to sit here although nothing reads it: a typo
+// of it was blessed as known and silently ignored. Sensitive
+// names go through their assembled vars so the literals stay
+// out of the binary string table.
 var knownEnvKeys = []string{
-	"ARGO_PORT", "ARGO_PROBE", "ARGO_PROTOCOL", "ARGO_DOMAIN",
-	"ARGO_AUTH", "CF_DOMAIN", "CF_PREFERRED", "CFIP", "CFPORT",
+	"ARGO_PORT", "ARGO_PROBE", "ARGO_PROTOCOL", envArgoDomain,
+	envArgoAuth, "CF_DOMAIN", "CF_PREFERRED", "CFIP",
 	"HY2_UP_MBPS", "HY2_DOWN_MBPS", "HY2_OBFS_PASSWORD",
 	"EARLY_DATA", "UUID", "NODE_HOST", "STATE_DIR",
 	"SERVER_MEMORY", "MEM_LIMIT_MB", "MAX_CONN_PER_IP",
-	"SITE_GATE", "TG_ENABLE", "NOTIFY_ENABLE",
+	"SITE_GATE", envTGEnable, envNotifyEnable,
 	"NODE_PORT", "SUB_PATH", "MAX_CONN", "PERF_MODE",
 	"DNS_SERVER", "REALITY_SNI", "CHAT_ID", "NODE_PREFIX",
+	"NAME", "FP", "PUBLIC_HOST", envTunnelDomain,
+	envTunnelToken, envTunnelSecret, envTunnelEnable,
+	envDisableArgo, envBotToken, envNotifyToken, "NOTIFY_CHAT",
+	envAdminPass, envAdminPassword, envWatchdogSec,
+	envSubToken, envTGAPIBase, envSimpleDebug, envSimpleTGLocal,
+	"IP_LOOKUP_ENDPOINTS", "COUNTRY_LOOKUP_ENDPOINTS",
+	"SERVER_IP", "P_SERVER_IP", "ALLOCATION_IP", "PTERODACTYL_IP",
+	"DOMAIN", "PUBLIC_DOMAIN", "RAILWAY_PUBLIC_DOMAIN",
+	"RENDER_EXTERNAL_HOSTNAME", "KOYEB_PUBLIC_DOMAIN",
+	"ZEABUR_WEB_URL", "SPACE_HOST", "PUBLIC_IP", "NODE_IP",
+	"SERVER_PORT", "P_SERVER_PORT", "PORT", "WEBSITES_PORT",
+	"APP_PORT", "HTTP_PORT", "WEB_PORT", "ALLOCATION_PORT",
+	"SITE_ORIGIN_PORT", "SITE_DOMAIN_NAME", "SITE_DOMAIN_KEY",
+	"SITE_PUBLIC_HOST", "SITE_PUBLIC_PORT", "SITE_ENTRY_HOST",
+	"SITE_INDEX_PATH", "SITE_MESSAGE_KEY", "SITE_MESSAGE_ID",
+	"SITE_MESSAGE_ENABLE", "SITE_PUBLISH_ENABLE",
+	"SITE_PUBLISH_CHECK", "SITE_NAME_PREFIX", "SITE_OWNER_PASS",
+	"SITE_ASSET_REFRESH",
 }
 
 func editDistanceLE2(a, b string) bool {
@@ -1013,10 +1067,10 @@ func (e *engine) tunnelEnabledLocked() bool {
 	if e.launcher.TunnelEnable != nil {
 		return *e.launcher.TunnelEnable
 	}
-	if v, ok := parseEnvBool(envGet(envTunnelEnable)); ok {
+	if v, ok := envBoolDiag(envTunnelEnable); ok {
 		return v
 	}
-	if v, ok := parseEnvBool(envGet(envDisableArgo)); ok {
+	if v, ok := envBoolDiag(envDisableArgo); ok {
 		return !v
 	}
 	return true
@@ -1087,6 +1141,12 @@ func (e *engine) subPrefixCfg() string {
 	e.mu.Lock()
 	saved, launcher := e.saved, e.launcher
 	e.mu.Unlock()
+	return e.subPrefixFrom(saved, launcher)
+}
+
+// subPrefixFrom is subPrefixCfg over one captured settings
+// pair (publish snapshot single-lock read).
+func (e *engine) subPrefixFrom(saved, launcher settings) string {
 	for _, cand := range cfgCandidates(saved, launcher, "sub_path") {
 		v := cand[0]
 		if !strings.HasPrefix(v, "/") {
@@ -1337,7 +1397,7 @@ func (e *engine) tunnelProbeSource() string {
 	if launcher != nil {
 		return "launcher"
 	}
-	if _, ok := parseEnvBool(envGet("ARGO_PROBE")); ok {
+	if _, ok := envBoolDiag("ARGO_PROBE"); ok {
 		return "env"
 	}
 	return "default"
@@ -1350,7 +1410,7 @@ func tunnelProbeEffective(v *bool, launcher *bool) bool {
 	if launcher != nil {
 		return *launcher
 	}
-	if b, ok := parseEnvBool(envGet("ARGO_PROBE")); ok {
+	if b, ok := envBoolDiag("ARGO_PROBE"); ok {
 		return b
 	}
 	return false
@@ -1377,8 +1437,74 @@ func (e *engine) halfPairNote() string {
 		return "固定隧道只填了域名、缺密钥，已降级为临时隧道；补上密钥才走固定。"
 	case domain == "" && auth != "":
 		return "固定隧道只填了密钥、缺域名，已降级为临时隧道；补上域名才走固定。"
+	case domain == "trycloudflare.com":
+		return "固定隧道域名填的是 trycloudflare.com 本身（没有子域名），那不是固定域名，已按临时隧道运行；填自己的固定域名才走固定。"
 	case domain != "" && strings.HasSuffix(domain, ".trycloudflare.com"):
-		return "固定隧道域名是临时域名形态，已按临时隧道运行；填自己的固定域名才走固定。"
+		return "固定隧道域名是临时域名形态（*.trycloudflare.com 是临时隧道发的，不是固定域名），已按临时隧道运行；填自己的固定域名才走固定。"
+	}
+	return ""
+}
+
+// configConflictNotes names two silent-config traps in the
+// console warnings (names and layers only, never values):
+// same-layer env aliases filled with different values (the
+// first alias in the table wins, the other is dead config the
+// owner may believe is live), and a credential pair assembled
+// across layers (domain from saved, key from env, ...), which
+// breaks confusingly when one layer is later cleared.
+func configConflictNotes(saved, launcher settings) []string {
+	var notes []string
+	for key, names := range envAliases {
+		if len(names) < 2 {
+			continue
+		}
+		var filled []string
+		seen := map[string]bool{}
+		for _, name := range names {
+			if v := strings.TrimSpace(envGet(name)); v != "" {
+				filled = append(filled, name)
+				seen[v] = true
+			}
+		}
+		if len(filled) >= 2 && len(seen) >= 2 {
+			notes = append(notes, "配置冲突：环境变量 "+strings.Join(filled, "、")+
+				" 都填了且不一样（"+key+"），当前按顺序用 "+filled[0]+
+				"，其余不生效；删掉不用的那个免得改错地方。")
+		}
+	}
+	for _, pair := range []struct{ a, b, label string }{
+		{"argo_domain", "argo_auth", "固定隧道域名/密钥"},
+		{"bot_token", "chat_id", "TG 机器人/接收"},
+	} {
+		av, asrc := cfgSource(saved, launcher, pair.a)
+		bv, bsrc := cfgSource(saved, launcher, pair.b)
+		if av != "" && bv != "" && asrc != "" && bsrc != "" && asrc != bsrc {
+			notes = append(notes, pair.label+"是跨层拼对的：一半来自"+
+				srcLabel(asrc)+"、一半来自"+srcLabel(bsrc)+
+				"；清掉其中一层时这一对会散，留意。")
+		}
+	}
+	sort.Strings(notes)
+	return notes
+}
+
+// tgHalfPairNote names the missing TG half in the console:
+// exactly one of bot/chat configured disables notifications
+// entirely (no silent fallback to the built-in pair), and
+// until now nothing said which half was missing.
+func (e *engine) tgHalfPairNote() string {
+	e.mu.Lock()
+	cleared := e.saved.TGCleared && e.saved.BotToken == "" && e.saved.ChatID == ""
+	e.mu.Unlock()
+	if cleared {
+		return ""
+	}
+	token, chat := e.cfg("bot_token"), e.cfg("chat_id")
+	switch {
+	case token != "" && chat == "":
+		return "TG 只填了机器人、缺接收 Chat ID，通知已停用（不会退回默认机器人）；补上 Chat ID 或两个都清掉。"
+	case token == "" && chat != "":
+		return "TG 只填了接收 Chat ID、缺机器人，通知已停用（不会退回默认机器人）；补上机器人或两个都清掉。"
 	}
 	return ""
 }
@@ -4023,7 +4149,9 @@ func (e *engine) runClaimedCronJob(j cronJob, manual bool) {
 // <hex>", browser download), so housekeeping never deletes a
 // user file that merely contains ".tmp-".
 func ownTempName(name string) bool {
-	if name == ".tmp-browser-dl.zip" {
+	if name == ".tmp-browser-dl.zip" ||
+		strings.HasPrefix(name, ".tmp-browser-dl-") &&
+			strings.HasSuffix(name, ".zip") {
 		return true
 	}
 	isHex := func(s string) bool {
@@ -4085,7 +4213,7 @@ func cleanupOldFiles(dir string, now time.Time) int {
 				// .log/.bad-* contents are not housekeeping's.
 				return filepath.SkipDir
 			}
-			if name == ".tmp-browser-new" && !browserBusy {
+			if strings.HasPrefix(name, ".tmp-browser-") && !browserBusy {
 				if info, err := en.Info(); err == nil && now.Sub(info.ModTime()) > time.Hour {
 					if os.RemoveAll(path) == nil {
 						removed++
@@ -4115,7 +4243,7 @@ func cleanupOldFiles(dir string, now time.Time) int {
 			// The browser zip gets a longer leash and is never
 			// touched while a download is running.
 			limit := time.Hour
-			if name == ".tmp-browser-dl.zip" {
+			if strings.HasPrefix(name, ".tmp-browser-dl-") {
 				if browserBusy {
 					return nil
 				}
@@ -6525,6 +6653,37 @@ func browserHTTPClient() *http.Client {
 	}}
 }
 
+// swapDirAtomic moves newDir into dest without a
+// dest-missing window: the old tree is renamed aside to
+// trash first, the new tree renamed in, and only then is the
+// old tree deleted. A failed second rename restores the old
+// tree. (RemoveAll(dest)+Rename left no browser at all if
+// the rename failed or the process died between them.)
+func swapDirAtomic(newDir, dest, trash string) error {
+	hadOld := false
+	if _, err := os.Stat(dest); err == nil {
+		if err := os.Rename(dest, trash); err != nil {
+			return err
+		}
+		hadOld = true
+	}
+	if err := os.Rename(newDir, dest); err != nil {
+		if hadOld {
+			_ = os.Rename(trash, dest)
+		}
+		return err
+	}
+	if hadOld {
+		_ = os.RemoveAll(trash)
+	}
+	// Persist the rename itself, not just the contents.
+	if d, err := os.Open(filepath.Dir(dest)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
 func downloadHeadlessBrowser() error { return downloadBrowser("headless") }
 
 // downloadBrowser fetches the official Chrome for Testing
@@ -6550,13 +6709,12 @@ func downloadBrowser(kind string) error {
 	if existing != "" {
 		if out, serr := smokeBrowser(existing, root); serr != nil &&
 			parseMissingLib(out) == "" && !strings.Contains(out, "use: X") {
-			// Corrupted/truncated body: remove this kind's
-			// top dir and fall through to a fresh download
-			// (bounded: the fresh copy is not re-deleted).
-			if rel, rerr := filepath.Rel(filepath.Join(root, browserDlDir), existing); rerr == nil {
-				top := strings.Split(rel, string(filepath.Separator))[0]
-				_ = os.RemoveAll(filepath.Join(root, browserDlDir, top))
-			}
+			// Corrupted/truncated body: fall through to a
+			// fresh download. The corrupt copy stays in place
+			// until the new tree is ready to swap over it --
+			// deleting it first left a no-browser window for
+			// the whole download, and nothing at all if the
+			// download then failed.
 			existing = ""
 		}
 	}
@@ -6599,8 +6757,11 @@ func downloadBrowser(kind string) error {
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("下载失败，官方源返回 %d", resp.StatusCode)
 	}
-	tmpZip := filepath.Join(root, ".tmp-browser-dl.zip")
-	out, err := os.OpenFile(tmpZip, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	// Unique temp names: a fixed name meant a second download
+	// (or a stale file/symlink planted at that path) shared or
+	// redirected the first one's payload.
+	tmpZip := filepath.Join(root, fmt.Sprintf(".tmp-browser-dl-%d-%s.zip", os.Getpid(), randomHex(6)))
+	out, err := os.OpenFile(tmpZip, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -6638,6 +6799,11 @@ func downloadBrowser(kind string) error {
 			return fmt.Errorf("下载中断: %v", rerr)
 		}
 	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		os.Remove(tmpZip)
+		return err
+	}
 	if err := out.Close(); err != nil {
 		os.Remove(tmpZip)
 		return err
@@ -6647,9 +6813,8 @@ func downloadBrowser(kind string) error {
 		return errBrowserStopped
 	}
 	browserState.setDl(92, "解压中…")
-	tmpDir := filepath.Join(root, ".tmp-browser-new")
-	_ = os.RemoveAll(tmpDir)
-	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+	tmpDir, err := os.MkdirTemp(root, ".tmp-browser-new-")
+	if err != nil {
 		return err
 	}
 	if err := unzipBrowser(tmpZip, tmpDir); err != nil {
@@ -6683,8 +6848,8 @@ func downloadBrowser(kind string) error {
 		return err
 	}
 	dest := filepath.Join(destRoot, top)
-	_ = os.RemoveAll(dest)
-	if err := os.Rename(filepath.Join(tmpDir, top), dest); err != nil {
+	trash := filepath.Join(root, ".tmp-browser-old-"+randomHex(6))
+	if err := swapDirAtomic(filepath.Join(tmpDir, top), dest, trash); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return err
 	}
@@ -8124,7 +8289,8 @@ func (e *engine) consolePage() string {
 <label>优选域名</label><input id="preferred" placeholder="没填用默认，可填域名:端口">
 <div class="hint">Argo 节点入口，可填域名、IP 或域名:端口；端口任意 1-65535，不填端口默认 443。多条入口用逗号分隔（最多 8 条），每条生成一组 Argo 节点。</div>
 <label>订阅路径</label><input id="sub_path" placeholder="没填用默认">
-<div class="row" style="margin-top:10px"><span>重启隧道</span><button style="padding:7px 14px" onclick="act('refresh')">重启</button></div>
+<div class="row" style="margin-top:10px"><span>重启隧道</span><button style="padding:7px 14px" onclick="act('refresh')">重启（会断连重连）</button></div>
+<div class="hint">重启会先断开当前隧道再重新注册：固定隧道域名不变、但连接会中断片刻；临时隧道重连后域名可能换新，节点要重新复制。没事别点。</div>
 <div class="row"><span>强制重启服务器</span><button id="restartBtn" style="padding:7px 14px" onclick="forceRestart(this)">强制重启</button></div>
 <div class="hint">整个进程退出由面板重新拉起，会顺带拉最新版；点一次变确认、5 秒内再点一次才执行。</div>
 <div class="row"><span>TG 通知</span><select id="tg_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
@@ -8432,6 +8598,10 @@ func (e *engine) consoleState() map[string]any {
 	if note := e.halfPairNote(); note != "" {
 		warnings = append(warnings, note)
 	}
+	if note := e.tgHalfPairNote(); note != "" {
+		warnings = append(warnings, note)
+	}
+	warnings = append(warnings, configConflictNotes(saved, launcher)...)
 	e.mu.Lock()
 	fixedDegraded := e.fixedFailed
 	dataAlarm, dataFails := e.tunnelDataAlarm, e.tunnelDataFails
@@ -8758,6 +8928,21 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 	}
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()
+	// Re-check quit after taking the lock (heal already does):
+	// stop may have closed quit while this apply waited its
+	// turn, and rebuilding the core into a stopping engine
+	// resurrects listeners stop is about to close.
+	select {
+	case <-e.quit:
+		e.mu.Lock()
+		if e.applySeq == seq && e.applyStatus == "applying" {
+			e.applyStatus = "failed"
+			e.applyMsg = "服务正在停止，本次保存未生效；重启后检查配置。"
+		}
+		e.mu.Unlock()
+		return
+	default:
+	}
 	defer func() {
 		// A panic mid-apply is a failed apply, never "ok":
 		// the console polls this status and a false ok sends
@@ -9097,7 +9282,7 @@ func (e *engine) earlyDataOnLocked() bool {
 	if l != nil {
 		return *l
 	}
-	if v, ok := parseEnvBool(envGet("EARLY_DATA")); ok {
+	if v, ok := envBoolDiag("EARLY_DATA"); ok {
 		return v
 	}
 	return true // default on, paired with node ed= below
