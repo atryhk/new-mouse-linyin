@@ -104,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121969"
+var buildVersion = "2026121970"
 
 // ---------- state ----------
 
@@ -730,6 +730,79 @@ func scrubSensitiveEnv() {
 		rl.Cur = 0
 		_ = syscall.Setrlimit(syscall.RLIMIT_CORE, &rl)
 	}
+}
+
+// ---------- process resource floors ----------
+//
+// Panels commonly start the process with a 1024 fd soft limit;
+// five nodes + tunnel + console browser hit that long before
+// any connection budget does, and the failure reads as random
+// instability. Raise the soft limit toward the hard limit,
+// capped so an fd leak still surfaces as an error instead of
+// eating the whole memory budget first. Silent on failure:
+// a panel that forbids it keeps the old behaviour. In the
+// plugin form this raises the whole launcher process limit,
+// which is the process the engine actually lives in.
+const fdSoftLimitCap = 65536
+
+func fdLimitTarget(cur, max uint64) uint64 {
+	target := max
+	if target > fdSoftLimitCap {
+		target = fdSoftLimitCap
+	}
+	if target < cur {
+		return cur // only ever raise
+	}
+	return target
+}
+
+func raiseFDLimit() {
+	var rl syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl); err != nil {
+		return
+	}
+	if target := fdLimitTarget(rl.Cur, rl.Max); target > rl.Cur {
+		rl.Cur = target
+		_ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &rl)
+	}
+}
+
+// udpBufferCapBytes tiers the kernel UDP buffer ceiling by
+// memory budget: QUIC/HY2 want far more than the ~208KB stock
+// rmem_max and drop packets against it, but the ceiling is
+// also what a flood can pin per socket, so the 128MB tier
+// gets a quarter of the large-tier value.
+func udpBufferCapBytes(limitMB int) int {
+	switch tier := memTierMB(limitMB); {
+	case tier <= 128:
+		return 4 << 20
+	case tier <= 512:
+		return 8 << 20
+	default:
+		return 16 << 20
+	}
+}
+
+// raiseSysctlFloor writes value to a numeric sysctl only when
+// the current value is lower. Read-only /proc (the usual
+// panel container) fails silently and changes nothing; on a
+// VPS it raises the host ceiling, never lowers it.
+func raiseSysctlFloor(path string, value int) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	cur, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || cur >= value {
+		return
+	}
+	_ = os.WriteFile(path, []byte(strconv.Itoa(value)), 0o644)
+}
+
+func raiseUDPBuffers(limitMB int) {
+	capBytes := udpBufferCapBytes(limitMB)
+	raiseSysctlFloor("/proc/sys/net/core/rmem_max", capBytes)
+	raiseSysctlFloor("/proc/sys/net/core/wmem_max", capBytes)
 }
 
 // ---------- environment guard ----------
@@ -2559,6 +2632,7 @@ func vmessTransport(on bool, path string) map[string]any {
 
 func startEngine() error {
 	scrubSensitiveEnv()
+	raiseFDLimit()
 	gMu.Lock()
 	defer gMu.Unlock()
 	if g != nil {
@@ -2607,6 +2681,7 @@ func startEngine() error {
 		quit: make(chan struct{}), tunnelRestart: make(chan uint64, 1),
 	}
 	e.refreshMemBudget()
+	raiseUDPBuffers(e.memLimit())
 	e.guardFlags = guardFlags
 	loadPrevDiag()
 	envNearMissDiag(envSnapKeys())
@@ -2727,6 +2802,22 @@ func (e *engine) buildBoxConfig() []byte {
 	} else {
 		hy2["ignore_client_bandwidth"] = true
 	}
+	// Masquerade answers unauthenticated HTTP/3 probes with
+	// this deployment's ordinary plain 404 (static string
+	// form): the same face an unknown TCP path gets. Never
+	// proxy to the origin mux -- it carries subscription,
+	// console and WS routes, and its /healthz trusts loopback
+	// callers, which a masquerade proxy would forge.
+	hy2["masquerade"] = map[string]any{
+		"type":        "string",
+		"status_code": 404,
+		"headers": map[string][]string{
+			"Cache-Control":          {"no-store"},
+			"Content-Type":           {"text/html; charset=utf-8"},
+			"X-Content-Type-Options": {"nosniff"},
+		},
+		"content": e.notFoundPage(false),
+	}
 	if eff.HY2Obfs != "" {
 		hy2["obfs"] = map[string]any{"type": "salamander", "password": eff.HY2Obfs}
 	}
@@ -2756,10 +2847,19 @@ func (e *engine) buildBoxConfig() []byte {
 				"tls": map[string]any{
 					"enabled": true, "server_name": sni,
 					"reality": map[string]any{
-						"enabled":     true,
-						"handshake":   map[string]any{"server": sni, "server_port": 443},
-						"private_key": st.PrivateKey,
-						"short_id":    []string{st.ShortID},
+						"enabled":   true,
+						"handshake": map[string]any{"server": sni, "server_port": 443},
+						// Replay window: captured ClientHellos
+						// older than this are refused. 5m keeps
+						// the anti-replay value without
+						// rejecting real clients on drifted
+						// panel/phone clocks. (Field sits on
+						// the reality object, not handshake:
+						// upstream option schema, verified by
+						// prepareBox in tests.)
+						"max_time_difference": "5m",
+						"private_key":         st.PrivateKey,
+						"short_id":            []string{st.ShortID},
 					},
 				},
 			},
