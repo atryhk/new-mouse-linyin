@@ -162,7 +162,7 @@ def main():
                          ".comment", target]
         elif shutil.which("zig"):
             strip_cmd = ["zig", "objcopy", "--strip-all",
-                         "--remove-section", ".comment", target]
+                         "-R", ".comment", target]
         else:
             sys.exit("no cross strip tool (llvm-strip/zig) for "
                      + goarch + "; refusing unstripped plugin")
