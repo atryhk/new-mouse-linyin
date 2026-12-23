@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -122,6 +123,52 @@ def verify(pk, msg, sig):
 
 
 
+def zero_comment(path):
+    """Zero the .comment section in place. True only when the
+    section table parsed and .comment is absent or zeroed and
+    no .symtab remains; False on any structural surprise."""
+    with open(path, "rb") as fh:
+        data = bytearray(fh.read())
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return False
+    e_shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+        "<HHH", data, 0x3A)
+    if not e_shoff and not e_shnum:
+        return True
+    if e_shentsize < 64 or not e_shnum or e_shstrndx >= e_shnum:
+        return False
+    if e_shoff + e_shnum * e_shentsize > len(data):
+        return False
+
+    def sh(i):
+        off = e_shoff + i * e_shentsize
+        name, typ = struct.unpack_from("<II", data, off)
+        addr, offset, size = struct.unpack_from("<QQQ", data,
+                                               off + 0x10)
+        return name, typ, offset, size
+
+    _, _, str_off, str_size = sh(e_shstrndx)
+    if str_off + str_size > len(data):
+        return False
+    for i in range(e_shnum):
+        name, typ, offset, size = sh(i)
+        if name >= str_size:
+            return False
+        end = data.find(b"\0", str_off + name, str_off + str_size)
+        if end < 0:
+            return False
+        if data[str_off + name:end] == b".symtab":
+            return False
+        if data[str_off + name:end] == b".comment":
+            if offset + size > len(data):
+                return False
+            data[offset:offset + size] = b"\0" * size
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return True
+
+
 def main():
     dist = ROOT / os.environ.get("DIST_DIR", "dist")
     dist.mkdir(exist_ok=True)
@@ -158,18 +205,25 @@ def main():
         os.uname().machine, "")
     if goarch and host_arch and goarch != host_arch:
         if shutil.which("llvm-strip"):
-            strip_cmd = ["llvm-strip", "--strip-all", "-R",
-                         ".comment", target]
+            subprocess.run(["llvm-strip", "--strip-all", "-R",
+                            ".comment", target], check=True)
         elif shutil.which("zig"):
-            strip_cmd = ["zig", "objcopy", "--strip-all",
-                         "-R", ".comment", target]
+            # zig objcopy has no remove-section flag; strip to
+            # a sibling, move over, then zero .comment in place
+            # (simple's strip_any discipline), verifying the
+            # section table instead of trusting the tool.
+            subprocess.run(["zig", "objcopy", "--strip-all",
+                            target, target + ".s"], check=True)
+            shutil.move(target + ".s", target)
+            if not zero_comment(target):
+                sys.exit(".comment could not be verified zeroed; "
+                         "refusing unstripped plugin")
         else:
             sys.exit("no cross strip tool (llvm-strip/zig) for "
                      + goarch + "; refusing unstripped plugin")
     else:
-        strip_cmd = ["strip", "--strip-all", "-R", ".comment",
-                     target]
-    subprocess.run(strip_cmd, check=True)
+        subprocess.run(["strip", "--strip-all", "-R", ".comment",
+                        target], check=True)
     header = dist / "libgame.h"
     if header.exists():
         header.unlink()  # deployment is two files, no header
