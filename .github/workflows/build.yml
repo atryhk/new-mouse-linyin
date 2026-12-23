@@ -16,9 +16,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: plugin-go/go.mod
-      - name: Tools (garble, zig)
+      - name: Tools (garble, zig, cross strip)
         run: |
           set -euo pipefail
+          # Cross strip for the arm64 plugin: host strip cannot
+          # read aarch64 and zig objcopy --strip-all is
+          # unimplemented for this ELF; build_dist fails closed
+          # without a verified strip, so install real tools.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binutils-aarch64-linux-gnu llvm
           go install mvdan.cc/garble@v0.18.0
           curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.15.1/zig-x86_64-linux-0.15.1.tar.xz
           echo "c61c5da6edeea14ca51ecd5e4520c6f4189ef5250383db33d01848293bfafe05  /tmp/zig.tar.xz" | sha256sum -c -
