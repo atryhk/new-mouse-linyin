@@ -5,6 +5,7 @@
     game_settle;
     game_plugin_version;
     plugin_start;
+    plugin_stop;
     plugin_accept;
     plugin_status;
   local:

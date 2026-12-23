@@ -214,3 +214,93 @@ func TestSwapDirAtomicLinying(t *testing.T) {
 		t.Fatalf("old tree not restored: %q", raw)
 	}
 }
+
+// ---------- lifecycle coordinator / publish gate / quick-only refresh ----------
+
+func TestLifecyclePhaseAndStoppingGate(t *testing.T) {
+	e := &engine{quit: make(chan struct{}), st: &state{VariantSalt: "0123456789abcdef"}}
+	e.setPhase(phaseStarting)
+	if e.getPhase() != phaseStarting || e.stopping() {
+		t.Fatal("starting phase wrong")
+	}
+	e.setPhase(phaseRunning)
+	close(e.quit)
+	e.setPhase(phaseStopping)
+	if !e.stopping() || e.getPhase() != phaseStopping {
+		t.Fatal("stopping gate wrong")
+	}
+	// A stopping engine must not adopt egress or publish.
+	if _, ok := e.adoptEgress(0, "203.0.113.9"); ok {
+		t.Fatal("stopping engine adopted egress")
+	}
+	if !e.egressStale(0) {
+		t.Fatal("stopping engine egress not stale")
+	}
+	e.publishNodes() // must be a silent no-op, not a panic/write
+	// spawnRetry on a stopping engine returns without running fn.
+	ran := false
+	e.spawnRetry("test-stop", func() { ran = true })
+	e.wg.Wait()
+	if ran {
+		t.Fatal("spawnRetry ran fn on stopping engine")
+	}
+}
+
+func TestStartBlockedByStopPending(t *testing.T) {
+	gMu.Lock()
+	defer gMu.Unlock()
+	old := stopPending
+	defer func() { stopPending = old }()
+	pending := make(chan struct{})
+	stopPending = pending
+	if !startBlockedByStop() {
+		t.Fatal("pending stop must block start")
+	}
+	close(pending)
+	if startBlockedByStop() {
+		t.Fatal("quiesced stop must allow start")
+	}
+	if stopPending != nil {
+		t.Fatal("stopPending not cleared after quiesce")
+	}
+}
+
+func TestManualTunnelRefreshQuickOnly(t *testing.T) {
+	on := true
+	e := &engine{
+		quit: make(chan struct{}), tunnelRestart: make(chan uint64, 1),
+		saved: settings{TunnelEnable: &on}, tunnelFixed: true,
+	}
+	why := e.restartTunnelManual()
+	if why == "" || !strings.Contains(why, "固定隧道") {
+		t.Fatalf("fixed manual refresh not refused honestly: %q", why)
+	}
+	if e.tunnelRestartGen != 0 {
+		t.Fatal("fixed manual refresh queued a restart")
+	}
+	// Degraded-to-quick / quick form: manual refresh works.
+	e.tunnelFixed = false
+	if why := e.restartTunnelManual(); why != "" {
+		t.Fatalf("quick manual refresh refused: %s", why)
+	}
+	if e.tunnelRestartGen != 1 {
+		t.Fatalf("quick refresh gen = %d, want 1", e.tunnelRestartGen)
+	}
+}
+
+func TestEmptyNodeSetRefusedPublish(t *testing.T) {
+	e := &engine{
+		quit: make(chan struct{}), coreHealthy: true,
+		st: &state{UUID: "00000000-0000-4000-8000-000000000001", VariantSalt: "0123456789abcdef"},
+	}
+	if links := e.nodes(); len(links) != 0 {
+		t.Fatalf("unready links = %d, want 0", len(links))
+	}
+	b := e.bundle()
+	if len(b.links) != 0 || b.snap.tgReady() {
+		t.Fatal("empty bundle must not be TG-ready")
+	}
+	if s := e.snapshot(); s.nodeReady || s.tunnelUp {
+		t.Fatal("empty snapshot claims ready")
+	}
+}

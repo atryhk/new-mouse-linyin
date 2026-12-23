@@ -263,6 +263,12 @@ def load_plugin(floor=0):
                                       ctypes.c_int32]
         lib.plugin_status.restype = ctypes.c_int32
         lib.plugin_status.argtypes = [ctypes.c_char_p, ctypes.c_int32]
+        # Optional: older plugins have no stop export; the
+        # signal handler below then just exits the process.
+        stop = getattr(lib, "plugin_stop", None)
+        if stop is not None:
+            stop.restype = ctypes.c_int32
+            stop.argtypes = []
         return lib
     except (OSError, AttributeError, ValueError, KeyError):
         return None
@@ -746,7 +752,30 @@ def accept_loop():
                          daemon=True).start()
 
 
+def _shutdown(signum, frame):
+    # Panel stop (SIGTERM/SIGINT): reap the plugin engine
+    # (engine and background loops) before exiting,
+    # instead of orphaning child processes. Bounded by the
+    # engine's own stop wait; then exit regardless.
+    try:
+        if plugin is not None:
+            stop = getattr(plugin, "plugin_stop", None)
+            if stop is not None:
+                stop()
+    except Exception:
+        pass
+    try:
+        if not state["read_only"]:
+            save_state()
+    except Exception:
+        pass
+    os._exit(0)
+
+
 if __name__ == "__main__":
+    import signal
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
     if not state["read_only"]:
         save_state()
     threading.Thread(target=tick_loop, daemon=True).start()

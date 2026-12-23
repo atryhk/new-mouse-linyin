@@ -54,6 +54,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -104,7 +105,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121972"
+var buildVersion = "2026121973"
 
 // ---------- state ----------
 
@@ -1087,6 +1088,7 @@ func startGuardCover(flags int) error {
 	if err := e.startFront(); err != nil {
 		return err
 	}
+	e.setPhase(phaseRunning)
 	g = e
 	logf("site: listening on %d", e.port)
 	logf("site: remote guard %s", e.tunnelGuardMode())
@@ -1829,12 +1831,71 @@ type engine struct {
 	startedAt      time.Time
 	cfgRaw         []byte
 	quit           chan struct{}
+	phase          int32 // lifecycle phase, atomic; see phase* consts
 }
 
 var (
 	gMu sync.Mutex
 	g   *engine
+	// stopPending is non-nil while a previous engine's
+	// background loops are still quiescing past the bounded
+	// stop wait. A new start is refused until it closes, so
+	// two tunnel supervisors never run over the shared
+	// upstream globals. Guarded by gMu.
+	stopPending chan struct{}
 )
+
+// Lifecycle phases: the single coordinator gate for
+// start/stop. STARTING covers construction until the
+// background loops are spawned, RUNNING is steady state,
+// STOPPING begins the moment stop closes quit (every
+// side-effect path checks stopping() and bails), STOPPED
+// is terminal for this engine instance. Start and stop
+// themselves stay serialized by gMu, so a stop issued
+// during startup waits for startup to finish and then
+// stops the fully-built engine -- it can never observe a
+// half-built one, and nothing resurrects after it returns.
+const (
+	phaseStarting int32 = iota + 1
+	phaseRunning
+	phaseStopping
+	phaseStopped
+)
+
+func (e *engine) setPhase(p int32) { atomic.StoreInt32(&e.phase, p) }
+func (e *engine) getPhase() int32  { return atomic.LoadInt32(&e.phase) }
+
+// stopping reports whether stop has begun (quit closed).
+// Publish, TG, egress adoption and retry spawns check it so
+// in-flight work from a stopping engine cannot write notes,
+// notify, or republish after stop -- including after a
+// stop->start, where the old engine must stay silent.
+func (e *engine) stopping() bool {
+	if e == nil {
+		return true
+	}
+	select {
+	case <-e.quit:
+		return true
+	default:
+		return false
+	}
+}
+
+// startBlockedByStop reports whether a previous engine is
+// still quiescing. Caller holds gMu.
+func startBlockedByStop() bool {
+	if stopPending == nil {
+		return false
+	}
+	select {
+	case <-stopPending:
+		stopPending = nil
+		return false
+	default:
+		return true
+	}
+}
 
 // ---------- logging / health ----------
 var (
@@ -1909,8 +1970,19 @@ func (e *engine) supervise(name string, fn func()) {
 // then gives up loudly in the diag instead of leaving the
 // gate unsettled forever after one recovered panic.
 func (e *engine) spawnRetry(name string, fn func()) {
+	// Tracked by e.wg like the supervised loops: stop waits
+	// for country/egress work to quiesce instead of letting
+	// it publish into the next engine's lifetime. Callers
+	// either hold gMu (startup), lifecycleMu (apply), or are
+	// themselves wg loops (watchdog), so the Add never races
+	// a zero counter against stop's Wait.
+	e.wg.Add(1)
 	go func() {
+		defer e.wg.Done()
 		for attempt := 0; ; attempt++ {
+			if e.stopping() {
+				return
+			}
 			if !guardedOK(name, fn) {
 				return
 			}
@@ -2591,7 +2663,7 @@ func (e *engine) cachedEgress() (string, bool) {
 func (e *engine) egressStale(gen int) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return gen != e.hostGen || e.hostSource == "manual" || e.hostSource == "panel"
+	return e.stopping() || gen != e.hostGen || e.hostSource == "manual" || e.hostSource == "panel"
 }
 
 // waitEgress sleeps for d, waking early on shutdown, and reports
@@ -2612,7 +2684,7 @@ func (e *engine) waitEgress(gen int, d time.Duration) bool {
 func (e *engine) adoptEgress(gen int, ip string) (bool, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if gen != e.hostGen || e.hostSource == "manual" || e.hostSource == "panel" {
+	if e.stopping() || gen != e.hostGen || e.hostSource == "manual" || e.hostSource == "panel" {
 		return false, false
 	}
 	changed := e.nodeHost != ip
@@ -2746,6 +2818,9 @@ func startEngine() error {
 	if g != nil {
 		return nil
 	}
+	if startBlockedByStop() {
+		return fmt.Errorf("previous instance still stopping")
+	}
 	guardFlags, guardVeto := assessGuard(collectGuardInput())
 	if guardVeto {
 		return startGuardCover(guardFlags)
@@ -2788,6 +2863,7 @@ func startEngine() error {
 		health: "starting", coreHealthy: true, startedAt: time.Now(),
 		quit: make(chan struct{}), tunnelRestart: make(chan uint64, 1),
 	}
+	e.setPhase(phaseStarting)
 	e.refreshMemBudget()
 	raiseUDPBuffers(e.memLimit())
 	e.guardFlags = guardFlags
@@ -2854,6 +2930,7 @@ func startEngine() error {
 	go func() { defer e.wg.Done(); e.supervise("remote-supervisor", e.tunnelSupervisor) }()
 	go func() { defer e.wg.Done(); e.supervise("remote-probe", e.tunnelProbeLoop) }()
 	go func() { defer e.wg.Done(); e.supervise("cron", e.cronLoop) }()
+	e.setPhase(phaseRunning)
 	return nil
 }
 
@@ -7481,7 +7558,11 @@ func (e *engine) notesFileName() string { return filepath.Base(e.notesPath()) }
 // get a neutral ready line: node links, UUIDs, tunnel host and
 // subscription/console paths must never reach stdout/stderr.
 func (e *engine) publishNodes() {
-	if e == nil {
+	if e == nil || e.stopping() {
+		// A stopping engine never writes notes or announces:
+		// in-flight publish work must not resurrect owner
+		// files or TG notices after stop (or into a fresh
+		// engine after stop->start).
 		return
 	}
 	e.publishMu.Lock()
@@ -7606,6 +7687,7 @@ func engineStop() {
 	if g == nil {
 		return
 	}
+	g.setPhase(phaseStopping)
 	close(g.quit)
 	// Serialize with save/apply/heal: an in-flight apply or
 	// heal rebuild must finish (or observe quit and bail)
@@ -7616,7 +7698,9 @@ func engineStop() {
 	// of starting new work behind this wait.
 	g.lifecycleMu.Lock()
 	g.lifecycleMu.Unlock()
-	shutdownBrowser()
+	// Reverse of startup (box -> origin -> front -> loops):
+	// stop announcing, stop accepting, drain origin, close
+	// the core, then reap child processes (browser).
 	g.mu.Lock()
 	frontLn, frontSrv, frontCL := g.frontLn, g.frontSrv, g.frontCL
 	httpSrv, box, tgTimer := g.httpSrv, g.box, g.tgTimer
@@ -7639,6 +7723,7 @@ func engineStop() {
 	if box != nil {
 		_ = box.Close()
 	}
+	shutdownBrowser()
 	// Wait (bounded) for watchdog/tunnel supervisor to
 	// quiesce so a Stop->Start cannot run two tunnel
 	// supervisors over the shared upstream globals.
@@ -7648,7 +7733,12 @@ func engineStop() {
 	case <-done:
 	case <-time.After(15 * time.Second):
 		logf("site: background tasks did not stop in time")
+		// Refuse the next start until the old loops truly
+		// quiesce: two supervisors over shared upstream
+		// globals is worse than a refused start.
+		stopPending = done
 	}
+	g.setPhase(phaseStopped)
 	g = nil
 }
 

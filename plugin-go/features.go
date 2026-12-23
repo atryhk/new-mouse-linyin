@@ -3041,6 +3041,9 @@ func (e *engine) scheduleTGLocked(wait time.Duration) {
 	force := e.tgTimerForce
 	e.tgTimer = time.AfterFunc(wait, func() {
 		guarded("notice-timer", func() {
+			if e.stopping() {
+				return
+			}
 			e.mu.Lock()
 			e.tgTimerForce = false
 			e.mu.Unlock()
@@ -8607,7 +8610,7 @@ func (e *engine) consoleState() map[string]any {
 	dataAlarm, dataFails := e.tunnelDataAlarm, e.tunnelDataFails
 	e.mu.Unlock()
 	if dataAlarm {
-		warnings = append(warnings, fmt.Sprintf("固定隧道数据面连续 %d 轮不通，Argo 三节点已下线；未降级临时隧道（固定域名是身份，不擅自换）。检查固定域名解析/源站端口/隧道协议，或点重启隧道。", dataFails))
+		warnings = append(warnings, fmt.Sprintf("固定隧道数据面连续 %d 轮不通，Argo 三节点已下线；未降级临时隧道（固定域名是身份，不擅自换）。检查固定域名解析/源站端口/隧道协议；手动刷新对固定隧道无效，改配置保存或强制重启服务器可重连。", dataFails))
 	}
 	if fixedDegraded {
 		warnings = append(warnings, "固定隧道上次未注册成功，已降级为临时隧道；改固定域名/密钥/协议后保存会自动重试固定。")
@@ -9161,6 +9164,15 @@ func (e *engine) restartTunnelManual() string {
 		return "隧道开关是关的，先打开隧道再重启"
 	}
 	e.mu.Lock()
+	if e.tunnelFixed {
+		// Manual refresh is for the temporary (quick) tunnel
+		// only: a fixed tunnel's domain is its identity and
+		// the official connector reconnects on its own, so
+		// cutting it by hand only adds downtime. Settings
+		// saves still restart any form when config changes.
+		e.mu.Unlock()
+		return "当前是固定隧道，手动刷新只对临时隧道有效；固定隧道断线会自动重连，改配置保存后也会重连"
+	}
 	if time.Since(e.lastManualTunnelRestart) < 5*time.Second {
 		e.mu.Unlock()
 		return "刚重启过，等几秒再点"

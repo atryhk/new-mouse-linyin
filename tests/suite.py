@@ -80,6 +80,21 @@ def test_m2a():
           st["engine"]["running"])
     assert st["accepted"] >= 1000 and st["engine"]["running"]
     print("tick", lib.game_tick(8, 42, 60))
+    # Stop reaps the engine (tunnel/box/loops) and is
+    # idempotent; a fresh start after stop works (no double
+    # supervisor, no resurrection from the old engine).
+    lib.plugin_stop.restype = ctypes.c_int32
+    assert lib.plugin_stop() == 0
+    assert lib.plugin_stop() == 0
+    lib.plugin_status(buf, 8192)
+    st = json.loads(buf.value)
+    assert not st["started"] and not st["engine"]["running"], st
+    assert lib.plugin_start(cfg) == 0
+    time.sleep(1)
+    lib.plugin_status(buf, 8192)
+    st = json.loads(buf.value)
+    assert st["started"] and st["engine"]["running"], st
+    assert lib.plugin_stop() == 0
     print("M2A OK")
 
 

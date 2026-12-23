@@ -66,6 +66,21 @@ func plugin_start(configJSON *C.char) C.int {
 	return 0
 }
 
+//export plugin_stop
+func plugin_stop() C.int {
+	pluginMu.Lock()
+	defer pluginMu.Unlock()
+	if !pluginStarted {
+		return 0
+	}
+	// Reverse-order engine shutdown (front -> origin -> core
+	// -> browser, background loops quiesced) so a panel stop
+	// reaps engine children instead of orphaning them.
+	engineStop()
+	pluginStarted = false
+	return 0
+}
+
 type prependConn struct {
 	net.Conn
 	r io.Reader
