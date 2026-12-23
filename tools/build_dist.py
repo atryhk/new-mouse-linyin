@@ -192,38 +192,36 @@ def main():
                     "-ldflags=-s -w -extldflags=-Wl,--version-script=" + str(ROOT / "plugin-go" / "exports.map"), "-o", str(dist / "libgame.so"),
                     "."], cwd=ROOT / "plugin-go",
                    check=True, env=env)
-    # Fail closed: an unstripped plugin carries symbol/comment
-    # surface the build exists to remove; a strip failure is a
-    # broken build, not a warning. The host GNU strip cannot
-    # strip a foreign-arch plugin (the arm64 build silently
-    # shipped unstripped while this was check=False), so pick
-    # a cross-capable tool for foreign GOARCH: llvm-strip, else
-    # zig objcopy (CI installs zig for the arm64 CC anyway).
+    # Fail closed, verified outcome (simple's strip_any
+    # discipline): an unstripped plugin carries symbol/comment
+    # surface the build exists to remove. Host GNU strip cannot
+    # read a foreign-arch plugin and zig objcopy --strip-all is
+    # unimplemented for this ELF, so try each real strip tool,
+    # then fall back to zeroing .comment in pure Python -- the
+    # link already runs -s -w, so .comment is the residue, and
+    # zero_comment refuses (build fails) if a .symtab remains
+    # or the section table does not parse. Never check=False
+    # and ship whatever came out.
     target = str(dist / "libgame.so")
-    goarch = os.environ.get("GOARCH", "")
-    host_arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(
-        os.uname().machine, "")
-    if goarch and host_arch and goarch != host_arch:
-        if shutil.which("llvm-strip"):
-            subprocess.run(["llvm-strip", "--strip-all", "-R",
-                            ".comment", target], check=True)
-        elif shutil.which("zig"):
-            # zig objcopy has no remove-section flag; strip to
-            # a sibling, move over, then zero .comment in place
-            # (simple's strip_any discipline), verifying the
-            # section table instead of trusting the tool.
-            subprocess.run(["zig", "objcopy", "--strip-all",
-                            target, target + ".s"], check=True)
+    stripped = False
+    for tool in ("strip", "llvm-strip", "aarch64-linux-gnu-strip"):
+        exe = shutil.which(tool)
+        if exe and subprocess.run(
+                [exe, "--strip-all", "-R", ".comment", target],
+                capture_output=True).returncode == 0:
+            stripped = True
+            break
+    if not stripped and shutil.which("zig"):
+        if subprocess.run(["zig", "objcopy", "--strip-all",
+                           target, target + ".s"],
+                          capture_output=True).returncode == 0:
             shutil.move(target + ".s", target)
-            if not zero_comment(target):
-                sys.exit(".comment could not be verified zeroed; "
-                         "refusing unstripped plugin")
+            stripped = zero_comment(target)
         else:
-            sys.exit("no cross strip tool (llvm-strip/zig) for "
-                     + goarch + "; refusing unstripped plugin")
-    else:
-        subprocess.run(["strip", "--strip-all", "-R", ".comment",
-                        target], check=True)
+            Path(target + ".s").unlink(missing_ok=True)
+    if not stripped and not zero_comment(target):
+        sys.exit("strip could not be verified (.comment/symtab); "
+                 "refusing to ship an unstripped plugin")
     header = dist / "libgame.h"
     if header.exists():
         header.unlink()  # deployment is two files, no header
