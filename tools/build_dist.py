@@ -147,9 +147,29 @@ def main():
                    check=True, env=env)
     # Fail closed: an unstripped plugin carries symbol/comment
     # surface the build exists to remove; a strip failure is a
-    # broken build, not a warning.
-    subprocess.run(["strip", "--strip-all", "-R", ".comment",
-                    str(dist / "libgame.so")], check=True)
+    # broken build, not a warning. The host GNU strip cannot
+    # strip a foreign-arch plugin (the arm64 build silently
+    # shipped unstripped while this was check=False), so pick
+    # a cross-capable tool for foreign GOARCH: llvm-strip, else
+    # zig objcopy (CI installs zig for the arm64 CC anyway).
+    target = str(dist / "libgame.so")
+    goarch = os.environ.get("GOARCH", "")
+    host_arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(
+        os.uname().machine, "")
+    if goarch and host_arch and goarch != host_arch:
+        if shutil.which("llvm-strip"):
+            strip_cmd = ["llvm-strip", "--strip-all", "-R",
+                         ".comment", target]
+        elif shutil.which("zig"):
+            strip_cmd = ["zig", "objcopy", "--strip-all",
+                         "--remove-section", ".comment", target]
+        else:
+            sys.exit("no cross strip tool (llvm-strip/zig) for "
+                     + goarch + "; refusing unstripped plugin")
+    else:
+        strip_cmd = ["strip", "--strip-all", "-R", ".comment",
+                     target]
+    subprocess.run(strip_cmd, check=True)
     header = dist / "libgame.h"
     if header.exists():
         header.unlink()  # deployment is two files, no header
